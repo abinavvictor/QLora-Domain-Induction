@@ -1,0 +1,602 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>QLoRA Domain Induction — Regulatory HITL Reviewer Dashboard</title>
+  <style>
+    :root {
+      --bg: #0b1120;
+      --surface: #111827;
+      --surface-2: #1e293b;
+      --border: #2b384e;
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --accent-soft: rgba(56, 189, 248, 0.14);
+      --ok: #22c55e;
+      --ok-soft: rgba(34, 197, 94, 0.14);
+      --warn: #f59e0b;
+      --warn-soft: rgba(245, 158, 11, 0.16);
+      --danger: #ef4444;
+      --danger-soft: rgba(239, 68, 68, 0.16);
+      --radius: 10px;
+      --font: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--font);
+      line-height: 1.45;
+    }
+    header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 12px;
+      padding: 16px 24px;
+      border-bottom: 1px solid var(--border);
+      background: rgba(17, 24, 39, 0.92);
+      position: sticky;
+      top: 0;
+      z-index: 20;
+      backdrop-filter: blur(8px);
+    }
+    .brand { display: flex; flex-direction: column; gap: 2px; }
+    .brand h1 { margin: 0; font-size: 18px; letter-spacing: -0.01em; }
+    .brand span { font-size: 12px; color: var(--muted); }
+    .header-actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+    button {
+      cursor: pointer;
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      color: var(--text);
+      padding: 8px 13px;
+      border-radius: 7px;
+      font-size: 13px;
+      font-weight: 500;
+      transition: all 0.15s ease;
+    }
+    button:hover { border-color: var(--accent); background: #263449; }
+    button.primary { background: #0284c7; border-color: #38bdf8; color: #fff; }
+    button.primary:hover { background: #0369a1; }
+    button.approve { background: #15803d; border-color: #22c55e; color: #fff; }
+    button.approve:hover { background: #166534; }
+    button.deny { background: #b91c1c; border-color: #ef4444; color: #fff; }
+    button.deny:hover { background: #991b1b; }
+    main { max-width: 1440px; margin: 0 auto; padding: 20px 24px 48px; }
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(195px, 1fr));
+      gap: 12px;
+      margin-bottom: 20px;
+    }
+    .kpi {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 14px 16px;
+    }
+    .kpi .label { font-size: 11px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); }
+    .kpi .val { font-size: 24px; font-weight: 700; margin-top: 6px; font-family: var(--mono); }
+    .kpi .sub { font-size: 12px; color: var(--muted); margin-top: 4px; }
+    .layout {
+      display: grid;
+      grid-template-columns: 380px 1fr;
+      gap: 18px;
+      align-items: start;
+    }
+    @media (max-width: 980px) { .layout { grid-template-columns: 1fr; } }
+    .panel {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      overflow: hidden;
+    }
+    .panel-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 12px 16px;
+      border-bottom: 1px solid var(--border);
+      background: rgba(30, 41, 59, 0.45);
+    }
+    .panel-header h2 { margin: 0; font-size: 14px; font-weight: 600; }
+    .panel-body { padding: 14px 16px; }
+    .queue-list { display: flex; flex-direction: column; gap: 10px; max-height: 640px; overflow-y: auto; }
+    .queue-item {
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 12px;
+      background: #0f172a;
+      cursor: pointer;
+      transition: border-color 0.15s;
+    }
+    .queue-item:hover, .queue-item.active { border-color: var(--accent); background: #142038; }
+    .row-between { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+    .badge {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 600;
+      font-family: var(--mono);
+    }
+    .badge.warn { background: var(--warn-soft); color: var(--warn); }
+    .badge.danger { background: var(--danger-soft); color: var(--danger); }
+    .badge.ok { background: var(--ok-soft); color: var(--ok); }
+    .badge.info { background: var(--accent-soft); color: var(--accent); }
+    .gate-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+      gap: 10px;
+      margin: 12px 0;
+    }
+    .gate-card {
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 12px;
+      background: #0f172a;
+    }
+    .gate-card.pass { border-left: 3px solid var(--ok); }
+    .gate-card.fail { border-left: 3px solid var(--danger); }
+    .gate-card .g-title { font-size: 11px; color: var(--muted); text-transform: uppercase; }
+    .gate-card .g-val { font-size: 13px; font-weight: 600; margin-top: 4px; font-family: var(--mono); }
+    pre.code {
+      background: #090e1a;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 12px;
+      font-family: var(--mono);
+      font-size: 12px;
+      overflow-x: auto;
+      white-space: pre-wrap;
+      color: #cbd5e1;
+      margin: 6px 0 0;
+    }
+    .two-col { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+    @media (max-width: 720px) { .two-col { grid-template-columns: 1fr; } }
+    label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 4px; }
+    input, select, textarea {
+      width: 100%;
+      background: #090e1a;
+      border: 1px solid var(--border);
+      color: var(--text);
+      border-radius: 7px;
+      padding: 8px 10px;
+      font-family: var(--font);
+      font-size: 13px;
+    }
+    textarea { min-height: 76px; resize: vertical; }
+    .controls-bar {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+      gap: 14px;
+      margin-bottom: 18px;
+    }
+    .toast {
+      position: fixed;
+      bottom: 20px;
+      right: 20px;
+      background: #1e293b;
+      border: 1px solid var(--accent);
+      color: #fff;
+      padding: 12px 16px;
+      border-radius: 8px;
+      font-size: 13px;
+      box-shadow: 0 10px 25px rgba(0,0,0,0.45);
+      display: none;
+      max-width: 440px;
+      z-index: 50;
+    }
+    .layer-bar { display: flex; flex-direction: column; gap: 8px; }
+    .bar-row { display: flex; align-items: center; gap: 10px; font-size: 12px; }
+    .bar-track { flex: 1; height: 8px; background: #090e1a; border-radius: 999px; overflow: hidden; }
+    .bar-fill { height: 100%; background: var(--accent); border-radius: 999px; }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <h1>QLoRA Domain Induction &mdash; Regulatory HITL Reviewer Dashboard</h1>
+      <span>Sentinel Recover v2 &bull; Formal Boundary Checkpoint <code>v_ver</code> &bull; PostgreSQL Audit Trail &rarr; QLoRA SFT Flywheel</span>
+    </div>
+    <div class="header-actions">
+      <button onclick="seedDemo()">Seed Synthetic Demo Data</button>
+      <button onclick="extractSft()">Extract SFT Splits + SHA-256 Hash</button>
+      <button class="primary" onclick="refreshAll()">Refresh</button>
+    </div>
+  </header>
+
+  <main>
+    <!-- KPI Ribbon -->
+    <section class="kpi-grid">
+      <div class="kpi">
+        <div class="label">Escalation Rate (&rho;)</div>
+        <div class="val" id="kpi-rho">--</div>
+        <div class="sub" id="kpi-total">0 disputes logged</div>
+      </div>
+      <div class="kpi">
+        <div class="label">Pending HITL Queue</div>
+        <div class="val" id="kpi-pending">0</div>
+        <div class="sub" id="kpi-exposure">$0.00 exposure paused</div>
+      </div>
+      <div class="kpi">
+        <div class="label">Human-Verified SFT Labels</div>
+        <div class="val" id="kpi-human">0</div>
+        <div class="sub">Gold labels in dispute_history</div>
+      </div>
+      <div class="kpi">
+        <div class="label">Regulatory Dollar Gate</div>
+        <div class="val" id="kpi-threshold">$500.00</div>
+        <div class="sub" id="kpi-tau">Confidence &tau; = 0.80</div>
+      </div>
+      <div class="kpi">
+        <div class="label">Active Auditor Model</div>
+        <div class="val" style="font-size:16px;" id="kpi-provider">--</div>
+        <div class="sub" id="kpi-latency">Avg latency: 0 ms</div>
+      </div>
+    </section>
+
+    <!-- Simulator & Policy Controls -->
+    <section class="controls-bar">
+      <div class="panel">
+        <div class="panel-header"><h2>Run Live Dispute Through Hybrid FSM</h2></div>
+        <div class="panel-body">
+          <div class="two-col">
+            <div>
+              <label for="sim-order">Select Seeded Order</label>
+              <select id="sim-order"></select>
+            </div>
+            <div>
+              <label for="sim-provider">Auditor Model (Endpoint Substitution)</label>
+              <select id="sim-provider">
+                <option value="mock">QLoRA Domain Model (M_tuned Demo)</option>
+                <option value="qlora_local">Local LoRA Server (http://127.0.0.1:8001/v1)</option>
+                <option value="groq">Groq Baseline Llama-3.3-70B (M_base)</option>
+              </select>
+            </div>
+          </div>
+          <div style="margin-top:10px; display:flex; gap:8px; align-items:center;">
+            <button class="primary" onclick="runDispute()">Execute FSM Workflow</button>
+            <span id="sim-result" style="font-size:12px; color:var(--muted);"></span>
+          </div>
+        </div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-header"><h2>Regulatory Threshold &amp; Checkpoint Policy</h2></div>
+        <div class="panel-body">
+          <div class="two-col">
+            <div>
+              <label for="pol-threshold">HITL Dollar Threshold (USD)</label>
+              <input id="pol-threshold" type="number" step="50" min="0" value="500" />
+            </div>
+            <div>
+              <label for="pol-tau">Verification Confidence &tau; (0.0&ndash;1.0)</label>
+              <input id="pol-tau" type="number" step="0.05" min="0" max="1" value="0.80" />
+            </div>
+          </div>
+          <div style="margin-top:10px;">
+            <button onclick="savePolicy()">Update Regulatory Policy</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Main HITL Reviewer Workbench -->
+    <section class="layout">
+      <div class="panel">
+        <div class="panel-header">
+          <h2>Human Review Queue</h2>
+          <select id="queue-filter" style="width:auto; padding:4px 8px;" onchange="loadQueue()">
+            <option value="pending">Pending</option>
+            <option value="resolved">Resolved</option>
+            <option value="all">All</option>
+          </select>
+        </div>
+        <div class="panel-body">
+          <div class="queue-list" id="queue-list">
+            <div style="color:var(--muted); font-size:13px;">No disputes paused for review. Seed demo data and run a high-value order (e.g. ORD-2001 $2,450) or transit case (ORD-2003).</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-header">
+          <h2 id="detail-title">Case Audit &amp; Compliance Decision Workbench</h2>
+          <span class="badge info" id="detail-status">Select a case</span>
+        </div>
+        <div class="panel-body" id="detail-body">
+          <p style="color:var(--muted); font-size:13px;">
+            Select a paused dispute from the Human Review Queue to inspect its evidence bundle,
+            four-gate formal verification checkpoint (<code>v_ver</code>) audit report, model rationale,
+            and submit a binding compliance verdict that resumes execution and logs a gold-standard
+            training example into PostgreSQL <code>dispute_history</code>.
+          </p>
+        </div>
+      </div>
+    </section>
+
+    <!-- Bottom Analytics Row -->
+    <section class="two-col" style="margin-top:18px;">
+      <div class="panel">
+        <div class="panel-header"><h2>Resolution Layer Distribution (Section VIII-C)</h2></div>
+        <div class="panel-body">
+          <div class="layer-bar" id="layer-bars"></div>
+        </div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-header"><h2>Immutable Compliance Audit Log</h2></div>
+        <div class="panel-body" style="max-height:220px; overflow-y:auto;">
+          <pre class="code" id="audit-log-box">Loading...</pre>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <div class="toast" id="toast"></div>
+
+  <script>
+    let selectedReviewId = null;
+    let currentCases = [];
+
+    function toast(msg) {
+      const el = document.getElementById('toast');
+      el.textContent = msg;
+      el.style.display = 'block';
+      clearTimeout(window.__toastTimer);
+      window.__toastTimer = setTimeout(() => { el.style.display = 'none'; }, 4200);
+    }
+
+    async function api(path, opts = {}) {
+      const res = await fetch(path, {
+        headers: { 'Content-Type': 'application/json' },
+        ...opts,
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || JSON.stringify(data));
+      return data;
+    }
+
+    async function loadMetrics() {
+      const m = await api('/api/metrics');
+      document.getElementById('kpi-rho').textContent = (m.escalation_rate_rho * 100).toFixed(1) + '%';
+      document.getElementById('kpi-total').textContent = `${m.total_disputes_logged} disputes in dispute_history`;
+      document.getElementById('kpi-pending').textContent = m.pending_hitl_reviews;
+      document.getElementById('kpi-exposure').textContent = `$${Number(m.pending_hitl_exposure_usd).toLocaleString(undefined, {minimumFractionDigits:2})} paused`;
+      document.getElementById('kpi-human').textContent = m.human_verified_sft_examples;
+      document.getElementById('kpi-threshold').textContent = `$${Number(m.policy.hitl_amount_threshold_usd).toFixed(2)}`;
+      document.getElementById('kpi-tau').textContent = `Confidence τ = ${Number(m.policy.verification_confidence_tau).toFixed(2)}`;
+      document.getElementById('kpi-provider').textContent = m.policy.auditor_provider;
+      document.getElementById('kpi-latency').textContent = `Avg latency: ${m.avg_inference_latency_ms} ms`;
+
+      document.getElementById('pol-threshold').value = m.policy.hitl_amount_threshold_usd;
+      document.getElementById('pol-tau').value = m.policy.verification_confidence_tau;
+
+      const layers = m.resolution_layer_distribution || {};
+      const total = Object.values(layers).reduce((a, b) => a + b, 0) || 1;
+      const barHtml = Object.entries(layers).map(([k, v]) => {
+        const pct = ((v / total) * 100).toFixed(1);
+        return `<div class="bar-row">
+          <span style="width:160px; font-family:var(--mono);">${k}</span>
+          <div class="bar-track"><div class="bar-fill" style="width:${pct}%"></div></div>
+          <span style="width:72px; text-align:right; font-family:var(--mono);">${v} (${pct}%)</span>
+        </div>`;
+      }).join('') || '<span style="color:var(--muted); font-size:12px;">No resolved records yet.</span>';
+      document.getElementById('layer-bars').innerHTML = barHtml;
+    }
+
+    async function loadOrders() {
+      const orders = await api('/api/orders');
+      const sel = document.getElementById('sim-order');
+      if (!orders.length) {
+        sel.innerHTML = '<option value="">-- Seed demo orders first --</option>';
+        return;
+      }
+      sel.innerHTML = orders.map(o => {
+        const usd = (o.amount_cents / 100).toFixed(2);
+        return `<option value="${o.order_id}">${o.order_id} | $${usd} | DB:${o.status} | ${o.tracking_num || 'NO_TRACK'} (${o.merchant_category})</option>`;
+      }).join('');
+    }
+
+    async function loadQueue() {
+      const status = document.getElementById('queue-filter').value;
+      currentCases = await api(`/api/reviews?status=${encodeURIComponent(status)}`);
+      const box = document.getElementById('queue-list');
+      if (!currentCases.length) {
+        box.innerHTML = `<div style="color:var(--muted); font-size:13px;">No ${status} review cases.</div>`;
+        return;
+      }
+      box.innerHTML = currentCases.map(c => {
+        const isHighVal = c.amount_usd > c.threshold_usd;
+        const badgeCls = c.status === 'resolved' ? 'ok' : (isHighVal ? 'danger' : 'warn');
+        const activeCls = c.review_id === selectedReviewId ? 'active' : '';
+        return `<div class="queue-item ${activeCls}" onclick="selectCase('${c.review_id}')">
+          <div class="row-between">
+            <strong>${c.order_id}</strong>
+            <span class="badge ${badgeCls}">$${Number(c.amount_usd).toFixed(2)}</span>
+          </div>
+          <div class="row-between" style="margin-top:6px; font-size:12px; color:var(--muted);">
+            <span>${c.review_id}</span>
+            <span>${c.merchant_category}</span>
+          </div>
+          <div style="margin-top:6px; display:flex; flex-wrap:wrap; gap:4px;">
+            ${(c.escalation_reasons || []).slice(0, 2).map(r => `<span class="badge info">${r.split(' ')[0]}</span>`).join('')}
+          </div>
+        </div>`;
+      }).join('');
+    }
+
+    function selectCase(reviewId) {
+      selectedReviewId = reviewId;
+      const c = currentCases.find(x => x.review_id === reviewId);
+      if (!c) return;
+      loadQueue();
+      document.getElementById('detail-title').textContent = `Audit Workbench — ${c.order_id} (${c.review_id})`;
+      document.getElementById('detail-status').textContent = c.status.toUpperCase();
+
+      const v = c.verification_report || {};
+      const decisionForm = c.status === 'resolved'
+        ? `<div class="gate-card pass" style="margin-top:14px;">
+            <div class="g-title">Resolved Human Compliance Verdict</div>
+            <div class="g-val">${(c.human_verdict || '').toUpperCase()} by ${c.reviewer_id}</div>
+            <p style="font-size:13px; margin:6px 0 0;">${c.human_rationale || ''}</p>
+          </div>`
+        : `<div style="margin-top:16px; border-top:1px solid var(--border); padding-top:14px;">
+            <h3 style="margin:0 0 10px; font-size:14px;">Submit Binding Compliance Decision (Resumes Graph &rarr; Writes to QLoRA Training Corpus)</h3>
+            <div class="two-col">
+              <div>
+                <label for="rev-id">Compliance Reviewer ID</label>
+                <input id="rev-id" value="compliance_officer_01" />
+              </div>
+              <div>
+                <label>Model Proposed Verdict</label>
+                <input disabled value="${(c.proposed_verdict || 'escalate').toUpperCase()} (conf: ${c.confidence_score ?? 'N/A'})" />
+              </div>
+            </div>
+            <div style="margin-top:10px;">
+              <label for="rev-rationale">Evidence-Grounded Rationale (saved as SFT completion target)</label>
+              <textarea id="rev-rationale" placeholder="Cite DB status, carrier tracking telemetry, and policy rationale...">${c.proposed_rationale || ''}</textarea>
+            </div>
+            <div style="margin-top:12px; display:flex; gap:10px;">
+              <button class="approve" onclick="submitDecision('${c.review_id}', 'approve')">Approve Refund (Execute Stripe)</button>
+              <button class="deny" onclick="submitDecision('${c.review_id}', 'deny')">Deny Dispute (Defend Chargeback)</button>
+            </div>
+          </div>`;
+
+      document.getElementById('detail-body').innerHTML = `
+        <div class="gate-grid">
+          <div class="gate-card ${v.valid_format ? 'pass' : 'fail'}">
+            <div class="g-title">Predicate 1: valid(&sigma;)</div>
+            <div class="g-val">${v.valid_format ? 'PASS' : 'FAIL'}</div>
+          </div>
+          <div class="gate-card ${v.confidence_passed ? 'pass' : 'fail'}">
+            <div class="g-title">Predicate 2: conf &ge; &tau;</div>
+            <div class="g-val">${Number(v.confidence || 0).toFixed(2)} / ${Number(v.confidence_threshold_tau || 0.8).toFixed(2)}</div>
+          </div>
+          <div class="gate-card ${v.rules_consistent ? 'pass' : 'fail'}">
+            <div class="g-title">Predicate 3: consistent(&sigma;, R)</div>
+            <div class="g-val">${v.rules_consistent ? 'PASS' : 'FAIL'}</div>
+          </div>
+          <div class="gate-card ${v.within_auto_amount_limit ? 'pass' : 'fail'}">
+            <div class="g-title">Regulatory Dollar Gate</div>
+            <div class="g-val">$${Number(c.amount_usd).toFixed(2)} / $${Number(c.threshold_usd).toFixed(2)}</div>
+          </div>
+        </div>
+
+        <div style="margin-top:8px;">
+          <label>Escalation Trigger Reasons</label>
+          <pre class="code">${JSON.stringify(c.escalation_reasons, null, 2)}</pre>
+        </div>
+
+        <div class="two-col" style="margin-top:12px;">
+          <div>
+            <label>Evidence Bundle (DB + Carrier Shippo)</label>
+            <pre class="code">${JSON.stringify(c.evidence_bundle, null, 2)}</pre>
+          </div>
+          <div>
+            <label>Model Output (${c.model_id || 'unknown'})</label>
+            <pre class="code">${c.raw_model_output || 'N/A'}</pre>
+          </div>
+        </div>
+        ${decisionForm}
+      `;
+    }
+
+    async function submitDecision(reviewId, verdict) {
+      const reviewer_id = document.getElementById('rev-id').value.trim();
+      const rationale = document.getElementById('rev-rationale').value.trim();
+      if (rationale.length < 10) {
+        toast('Please enter an evidence-grounded rationale (min 10 characters).');
+        return;
+      }
+      try {
+        const res = await api(`/api/reviews/${reviewId}/decision`, {
+          method: 'POST',
+          body: JSON.stringify({ verdict, rationale, reviewer_id }),
+        });
+        toast(`Resumed ${res.order_id}: ${res.final_status} | Logged to dispute_history!`);
+        await refreshAll();
+        selectCase(reviewId);
+      } catch (e) {
+        toast('Error: ' + e.message);
+      }
+    }
+
+    async function runDispute() {
+      const order_id = document.getElementById('sim-order').value;
+      const provider_override = document.getElementById('sim-provider').value;
+      if (!order_id) { toast('Seed demo orders first.'); return; }
+      try {
+        const res = await api('/api/disputes/run', {
+          method: 'POST',
+          body: JSON.stringify({ order_id, provider_override }),
+        });
+        const msg = res.awaiting_human_review
+          ? `PAUSED for Human Review (${res.review_id}) — ${res.escalation_reasons.join('; ')}`
+          : `AUTO-RESOLVED: ${res.resolution_status} (${res.resolution_layer}) in ${res.step_count} steps`;
+        document.getElementById('sim-result').textContent = msg;
+        toast(msg);
+        await refreshAll();
+        if (res.review_id) selectCase(res.review_id);
+      } catch (e) {
+        toast('Error: ' + e.message);
+      }
+    }
+
+    async function savePolicy() {
+      try {
+        const hitl_amount_threshold_usd = parseFloat(document.getElementById('pol-threshold').value);
+        const verification_confidence_tau = parseFloat(document.getElementById('pol-tau').value);
+        await api('/api/policy', {
+          method: 'PUT',
+          body: JSON.stringify({ hitl_amount_threshold_usd, verification_confidence_tau }),
+        });
+        toast(`Updated regulatory threshold to $${hitl_amount_threshold_usd.toFixed(2)}, τ=${verification_confidence_tau.toFixed(2)}`);
+        await loadMetrics();
+      } catch (e) {
+        toast('Policy error: ' + e.message);
+      }
+    }
+
+    async function seedDemo() {
+      try {
+        const res = await api('/api/demo/seed', { method: 'POST' });
+        toast(`Seeded ${res.showcase_orders_seeded} orders & ${res.history_records_seeded} synthetic dispute_history records.`);
+        await refreshAll();
+      } catch (e) {
+        toast('Seed error: ' + e.message);
+      }
+    }
+
+    async function extractSft() {
+      try {
+        const res = await api('/api/sft/extract', { method: 'POST' });
+        const s = res.stats.split_sizes;
+        toast(`SFT Extracted! Train=${s.D_train_balanced}, Val=${s.D_val}, Eval=${s.D_eval} | Eval SHA256=${res.split_hashes.D_eval_sha256.slice(0,12)}...`);
+      } catch (e) {
+        toast('Extract error: ' + e.message);
+      }
+    }
+
+    async function loadAuditLogs() {
+      const logs = await api('/api/audit-logs?limit=25');
+      const box = document.getElementById('audit-log-box');
+      if (!logs.length) { box.textContent = 'No audit events recorded yet.'; return; }
+      box.textContent = logs.map(l => `[${l.created_at}] ${l.order_id} | ${l.action} (${l.actor}) -> ${l.detail}`).join('\n');
+    }
+
+    async function refreshAll() {
+      await Promise.all([loadMetrics(), loadOrders(), loadQueue(), loadAuditLogs()]);
+    }
+
+    refreshAll();
+  </script>
+</body>
+</html>

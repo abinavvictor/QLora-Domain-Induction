@@ -1,0 +1,34 @@
+# Python artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+
+# Secrets & environment
+.env
+.env.local
+.env.*.local
+
+# Local databases & runtime state
+*.sqlite
+*.sqlite3
+*.db
+
+# Training checkpoints, adapters, & large generated artifacts
+checkpoints/
+adapters/
+outputs/
+artifacts/runs/
+artifacts/splits/*.jsonl
+!artifacts/splits/.gitkeep
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
