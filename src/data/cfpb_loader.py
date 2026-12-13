@@ -234,6 +234,9 @@ _COMMON_INSTITUTION_ALIASES: Tuple[str, ...] = (
     "green dot",
     "greendot",
     "netspend",
+    "bilt",
+    "nbt",
+    "nbt bank",
 )
 
 
@@ -260,6 +263,44 @@ def build_company_mask_pattern(company_names: Sequence[str] = ()) -> re.Pattern[
     return re.compile(pattern, flags=re.IGNORECASE)
 
 
+_DEFAULT_INSTITUTION_PATTERN: Optional[re.Pattern[str]] = None
+_COMPANY_SPECIFIC_PATTERN_CACHE: Dict[str, Optional[re.Pattern[str]]] = {}
+
+
+def _get_default_institution_pattern() -> re.Pattern[str]:
+    global _DEFAULT_INSTITUTION_PATTERN
+    if _DEFAULT_INSTITUTION_PATTERN is None:
+        ordered = sorted(set(_COMMON_INSTITUTION_ALIASES), key=len, reverse=True)
+        _DEFAULT_INSTITUTION_PATTERN = re.compile(
+            r"(?<!\w)(?:" + "|".join(re.escape(p) for p in ordered) + r")(?!\w)",
+            flags=re.IGNORECASE,
+        )
+    return _DEFAULT_INSTITUTION_PATTERN
+
+
+def _get_company_specific_pattern(company_name: str) -> Optional[re.Pattern[str]]:
+    key = company_name.strip().lower()
+    if not key or key == "unknown":
+        return None
+    if key in _COMPANY_SPECIFIC_PATTERN_CACHE:
+        return _COMPANY_SPECIFIC_PATTERN_CACHE[key]
+    phrases: set[str] = set()
+    cleaned = re.sub(r"[^a-z0-9&.\-\s]", " ", key)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    if len(cleaned) >= 4:
+        phrases.add(cleaned)
+    for tok in re.findall(r"[a-z]{4,}", cleaned):
+        if tok not in _GENERIC_CORP_TOKENS:
+            phrases.add(tok)
+    if not phrases:
+        _COMPANY_SPECIFIC_PATTERN_CACHE[key] = None
+        return None
+    ordered = sorted(phrases, key=len, reverse=True)
+    pat = re.compile(r"(?<!\w)(?:" + "|".join(re.escape(p) for p in ordered) + r")(?!\w)", flags=re.IGNORECASE)
+    _COMPANY_SPECIFIC_PATTERN_CACHE[key] = pat
+    return pat
+
+
 def mask_company_names_in_narrative(
     narrative: str,
     company_name: Optional[str] = None,
@@ -267,8 +308,14 @@ def mask_company_names_in_narrative(
 ) -> str:
     """Replace institution names inside consumer narratives with `[INSTITUTION]`."""
     text = str(narrative or "")
-    pat = compiled_pattern or build_company_mask_pattern([company_name] if company_name else [])
-    masked = pat.sub("[INSTITUTION]", text)
+    if compiled_pattern is not None:
+        masked = compiled_pattern.sub("[INSTITUTION]", text)
+    else:
+        masked = _get_default_institution_pattern().sub("[INSTITUTION]", text)
+        if company_name:
+            comp_pat = _get_company_specific_pattern(company_name)
+            if comp_pat is not None:
+                masked = comp_pat.sub("[INSTITUTION]", masked)
     # Collapse repeated adjacent masks like "[INSTITUTION] [INSTITUTION]"
     masked = re.sub(r"(\[INSTITUTION\]\s*){2,}", "[INSTITUTION] ", masked)
     return masked.strip()
@@ -459,14 +506,20 @@ def fetch_cfpb_complaints(
         "Money transfer, virtual currency, or money service",
     ),
     hf_dataset_id: str = CFPB_HF_DATASET_ID,
-    max_rows_scanned: int = 500_000,
+    max_rows_scanned: int = 3_000_000,
+    progress_every: int = 100_000,
+    random_seed: int = 42,
 ) -> List[Dict[str, Any]]:
     """Stream real resolved CFPB complaints with narratives from the public CC0 Parquet mirror.
 
     When `natural_distribution=True`, preserves the true real-world CFPB closure distribution
-    up to `total_limit` records (no class subsampling). When `False`, collects `per_class_limit`
-    records per closure class for class-equalized diagnostics.
+    up to `total_limit` records (no class subsampling).
+    When `natural_distribution=False`, performs **year-stratified balanced sampling** so
+    `P(year | approve) == P(year | deny) == P(year | escalate)` identically, preventing
+    chronological-order confounding across classes in the upstream Parquet stream.
     """
+    import random as _random
+    from collections import defaultdict as _defaultdict
     from datasets import load_dataset
 
     product_set = {p.lower() for p in products}
@@ -475,12 +528,38 @@ def fetch_cfpb_complaints(
     seen_ids: set[str] = set()
     target_total = total_limit or (per_class_limit * 3)
 
+    # For year-matched balanced sampling: reservoir-sample per (verdict, year)
+    rng = _random.Random(random_seed)
+    year_reservoirs: Dict[str, Dict[CanonicalVerdict, List[Dict[str, Any]]]] = _defaultdict(
+        lambda: {"approve": [], "deny": [], "escalate": []}
+    )
+    year_seen: Dict[str, Dict[CanonicalVerdict, int]] = _defaultdict(
+        lambda: {"approve": 0, "deny": 0, "escalate": 0}
+    )
+
+    def _matched_balanced_total() -> int:
+        return sum(
+            min(len(buckets["approve"]), len(buckets["deny"]), len(buckets["escalate"]))
+            for buckets in year_reservoirs.values()
+        )
+
     ds = load_dataset(hf_dataset_id, split="train", streaming=True)
     scanned = 0
     for src in ds:
         scanned += 1
         if scanned > max_rows_scanned:
             break
+        if progress_every and scanned % progress_every == 0:
+            if natural_distribution:
+                print(
+                    f"  [cfpb stream] scanned={scanned:,} collected={len(records):,} counts={dict(counts)}",
+                    flush=True,
+                )
+            else:
+                print(
+                    f"  [cfpb stream] scanned={scanned:,} year_matched_per_class={_matched_balanced_total():,}/{per_class_limit:,} raw_counts={dict(counts)}",
+                    flush=True,
+                )
 
         prod = str(src.get("product") or "").strip()
         if prod.lower() not in product_set:
@@ -491,8 +570,6 @@ def fetch_cfpb_complaints(
         ).strip()
         verdict = CFPB_RESPONSE_TO_VERDICT.get(actual_resp)
         if verdict is None:
-            continue
-        if not natural_distribution and counts[verdict] >= per_class_limit:
             continue
 
         narrative_raw = src.get("consumer_complaint_narrative") or src.get("consumer_narrative")
@@ -505,12 +582,15 @@ def fetch_cfpb_complaints(
             continue
         seen_ids.add(cid)
 
+        date_rec = str(src.get("date_received") or "").strip()
+        year_bucket = date_rec[:4] if len(date_rec) >= 4 else "unknown"
+
         sub_prod = str(src.get("sub_product") or "None").strip()
         issue = str(src.get("issue") or "Unknown").strip()
         sub_issue = str(src.get("sub_issue") or "None").strip()
         intake_meta = {
             "complaint_id": cid,
-            "date_received": str(src.get("date_received") or ""),
+            "date_received": date_rec,
             "product": prod,
             "sub_product": sub_prod,
             "issue": issue,
@@ -527,30 +607,62 @@ def fetch_cfpb_complaints(
             product=prod,
         )
         user_prompt = build_cfpb_user_prompt(intake_meta, narrative)
-        records.append(
-            {
-                "example_id": f"cfpb-{cid}",
-                "complaint_id": cid,
-                "order_id": f"CFPB-{cid}",
-                "intake_meta": intake_meta,
-                "narrative": _clean_narrative(narrative),
-                "raw_company_response": actual_resp,
-                "resolved_verdict": verdict,
-                "prompt": user_prompt,
-                "completion": completion,
-                "messages": [
-                    {"role": "system", "content": build_cfpb_system_prompt()},
-                    {"role": "user", "content": user_prompt},
-                    {"role": "assistant", "content": completion},
-                ],
-            }
-        )
+        row = {
+            "example_id": f"cfpb-{cid}",
+            "complaint_id": cid,
+            "order_id": f"CFPB-{cid}",
+            "intake_meta": intake_meta,
+            "narrative": _clean_narrative(narrative),
+            "raw_company_response": actual_resp,
+            "resolved_verdict": verdict,
+            "prompt": user_prompt,
+            "completion": completion,
+            "messages": [
+                {"role": "system", "content": build_cfpb_system_prompt()},
+                {"role": "user", "content": user_prompt},
+                {"role": "assistant", "content": completion},
+            ],
+        }
         counts[verdict] += 1
+
         if natural_distribution:
+            records.append(row)
             if len(records) >= target_total:
                 break
-        elif all(c >= per_class_limit for c in counts.values()):
-            break
+        else:
+            # Algorithm R reservoir sampling per (year, verdict) up to `per_class_limit`
+            year_seen[year_bucket][verdict] += 1
+            seen_k = year_seen[year_bucket][verdict]
+            bucket = year_reservoirs[year_bucket][verdict]
+            if len(bucket) < per_class_limit:
+                bucket.append(row)
+            else:
+                j = rng.randint(0, seen_k - 1)
+                if j < per_class_limit:
+                    bucket[j] = row
+            if _matched_balanced_total() >= per_class_limit:
+                break
+
+    if not natural_distribution:
+        # Assemble exact year-matched balanced corpus: identical year counts across all 3 classes
+        per_year_avail = {
+            yr: min(len(b["approve"]), len(b["deny"]), len(b["escalate"]))
+            for yr, b in sorted(year_reservoirs.items())
+        }
+        remaining = per_class_limit
+        matched_records: List[Dict[str, Any]] = []
+        for yr, avail in sorted(per_year_avail.items(), key=lambda kv: -kv[1]):
+            take = min(avail, remaining)
+            if take <= 0:
+                continue
+            for cls in ("approve", "deny", "escalate"):
+                pool = list(year_reservoirs[yr][cls])
+                rng.shuffle(pool)
+                matched_records.extend(pool[:take])
+            remaining -= take
+            if remaining <= 0:
+                break
+        return matched_records
 
     return records
 

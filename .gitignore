@@ -34,6 +34,8 @@ artifacts/domain_induction_summary.json
 artifacts/cfpb_splits/*.jsonl
 artifacts/cfpb_splits_1500_balanced/*.jsonl
 artifacts/cfpb_splits_1500_natural/*.jsonl
+artifacts/cfpb_splits_11500_balanced/*.jsonl
+artifacts/cfpb_splits_11500_natural/*.jsonl
 artifacts/cfpb_benchmark/seed_*/
 artifacts/cfpb_benchmark/stage_cache/
 !artifacts/splits/.gitkeep

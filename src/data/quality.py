@@ -97,25 +97,34 @@ def deduplicate_examples(
     corpus = [ex.canonical_context_signature for ex in ordered]
     vectorizer = TfidfVectorizer(ngram_range=(1, 2), min_df=1, lowercase=True)
     tfidf = vectorizer.fit_transform(corpus)
-    sim_matrix = cosine_similarity(tfidf)
 
-    visited = [False] * len(ordered)
+    n = len(ordered)
+    visited = np.zeros(n, dtype=bool)
     retained: List[SFTExample] = []
     cluster_count = 0
+    block_size = 512
 
-    for i in range(len(ordered)):
-        if visited[i]:
-            continue
-        cluster_count += 1
-        members = [i]
-        visited[i] = True
-        for j in range(i + 1, len(ordered)):
-            if not visited[j] and sim_matrix[i, j] >= similarity_threshold:
-                visited[j] = True
-                members.append(j)
-        # Keep up to max_per_cluster diverse representatives
-        for idx in members[: max(1, max_per_cluster)]:
-            retained.append(ordered[idx])
+    for start in range(0, n, block_size):
+        end = min(n, start + block_size)
+        # Only compute similarities against rows >= start to stay memory-bounded at N=10k+
+        block_sims = (tfidf[start:end] @ tfidf[start:].T).toarray()
+        for local_idx in range(end - start):
+            i = start + local_idx
+            if visited[i]:
+                continue
+            cluster_count += 1
+            visited[i] = True
+            members = [i]
+            row = block_sims[local_idx]
+            matches = np.flatnonzero(row[local_idx + 1 :] >= similarity_threshold)
+            for rel_j in matches:
+                j = i + 1 + int(rel_j)
+                if not visited[j]:
+                    visited[j] = True
+                    members.append(j)
+            # Keep up to max_per_cluster diverse representatives
+            for idx in members[: max(1, max_per_cluster)]:
+                retained.append(ordered[idx])
 
     meta = {
         "input_count": len(examples),

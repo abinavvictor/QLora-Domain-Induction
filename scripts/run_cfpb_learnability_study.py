@@ -63,6 +63,7 @@ def main() -> None:
         description="CFPB Learnability (TF-IDF+LogReg), 5-Fold CV, Natural vs Balanced Priors & Bootstrap/Holm Analysis."
     )
     parser.add_argument("--fetch-1500", action="store_true", help="Stream 1,500 balanced + 1,500 natural CFPB complaints.")
+    parser.add_argument("--fetch-11500", action="store_true", help="Stream +10,000 more real CFPB complaints (11,500 balanced target + 11,500 natural).")
     parser.add_argument("--skip-eval", action="store_true", help="Exit after fetching datasets.")
     parser.add_argument("--tau", type=float, default=0.80)
     parser.add_argument("--output-path", type=Path, default=Path("artifacts/cfpb_benchmark/cfpb_learnability_and_stats_report.json"))
@@ -70,6 +71,8 @@ def main() -> None:
 
     bal_1500_dir = Path("artifacts/cfpb_splits_1500_balanced")
     nat_1500_dir = Path("artifacts/cfpb_splits_1500_natural")
+    bal_11500_dir = Path("artifacts/cfpb_splits_11500_balanced")
+    nat_11500_dir = Path("artifacts/cfpb_splits_11500_natural")
 
     if args.fetch_1500:
         if not (bal_1500_dir / "cfpb_raw_deduped.jsonl").exists():
@@ -82,6 +85,20 @@ def main() -> None:
             raw_nat = fetch_cfpb_complaints(total_limit=1500, natural_distribution=True)
             m_nat = build_cfpb_splits(raw_records=raw_nat, output_dir=nat_1500_dir)
             print("Saved natural 1,500 splits:", json.dumps(m_nat["class_distribution"]), flush=True)
+        if args.skip_eval and not args.fetch_11500:
+            return
+
+    if args.fetch_11500:
+        if not (nat_11500_dir / "cfpb_raw_deduped.jsonl").exists():
+            print("Fetching 11,500 natural-distribution real CFPB complaints (zero subsampling)...", flush=True)
+            raw_nat_11k = fetch_cfpb_complaints(total_limit=11_500, natural_distribution=True, max_rows_scanned=5_000_000)
+            m_nat_11k = build_cfpb_splits(raw_records=raw_nat_11k, output_dir=nat_11500_dir)
+            print("Saved natural 11,500 splits:", json.dumps(m_nat_11k["split_sizes"]), json.dumps(m_nat_11k["class_distribution"]), flush=True)
+        if not (bal_11500_dir / "cfpb_raw_deduped.jsonl").exists():
+            print("Fetching ~11,500 balanced real CFPB complaints (3,834/class target)...", flush=True)
+            raw_bal_11k = fetch_cfpb_complaints(per_class_limit=3_834, natural_distribution=False, max_rows_scanned=5_000_000)
+            m_bal_11k = build_cfpb_splits(raw_records=raw_bal_11k, output_dir=bal_11500_dir)
+            print("Saved balanced 11,500 splits:", json.dumps(m_bal_11k["split_sizes"]), json.dumps(m_bal_11k["class_distribution"]), flush=True)
         if args.skip_eval:
             return
 
@@ -268,6 +285,25 @@ def main() -> None:
         )
         report["cv5_1500_natural_class_balanced"] = run_cfpb_learnability_cv(
             records=nat_rows, n_splits=5, confidence_tau=args.tau, class_weight="balanced"
+        )
+
+    # --- 5. 5-Fold Stratified CV across 11,500 BALANCED real CFPB complaints (+10,000 scale-up) ---
+    if (bal_11500_dir / "cfpb_raw_deduped.jsonl").exists():
+        bal_11k_rows = _load_jsonl(bal_11500_dir / "cfpb_raw_deduped.jsonl")
+        print(f"Running 5-fold stratified CV on {len(bal_11k_rows)} balanced CFPB complaints...", flush=True)
+        report["cv5_11500_balanced"] = run_cfpb_learnability_cv(
+            records=bal_11k_rows, n_splits=5, confidence_tau=args.tau, class_weight="balanced"
+        )
+
+    # --- 6. 5-Fold Stratified CV across 11,500 NATURAL-DISTRIBUTION real CFPB complaints (+10,000 scale-up) ---
+    if (nat_11500_dir / "cfpb_raw_deduped.jsonl").exists():
+        nat_11k_rows = _load_jsonl(nat_11500_dir / "cfpb_raw_deduped.jsonl")
+        print(f"Running 5-fold stratified CV on {len(nat_11k_rows)} natural-distribution CFPB complaints...", flush=True)
+        report["cv5_11500_natural_unweighted"] = run_cfpb_learnability_cv(
+            records=nat_11k_rows, n_splits=5, confidence_tau=args.tau, class_weight=None
+        )
+        report["cv5_11500_natural_class_balanced"] = run_cfpb_learnability_cv(
+            records=nat_11k_rows, n_splits=5, confidence_tau=args.tau, class_weight="balanced"
         )
 
     args.output_path.parent.mkdir(parents=True, exist_ok=True)

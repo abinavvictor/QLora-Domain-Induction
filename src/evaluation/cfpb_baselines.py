@@ -314,6 +314,7 @@ def paired_bootstrap_delta_ci(
         }
 
     cls_to_idx = {c: i for i, c in enumerate(CANONICAL_CLASSES)}
+    n_cls = len(CANONICAL_CLASSES)
     y_true = np.array([cls_to_idx.get(g, 1) for g in gold_labels], dtype=np.int64)
     y_base = np.array([cls_to_idx.get(p, 1) for p in baseline_preds], dtype=np.int64)
     y_treat = np.array([cls_to_idx.get(p, 1) for p in treatment_preds], dtype=np.int64)
@@ -327,27 +328,31 @@ def paired_bootstrap_delta_ci(
     )
     obs_delta_f1 = obs_f1_treat - obs_f1_base
 
+    # Exact O(1)-memory bootstrap via Multinomial resampling over the 3x3x3 joint contingency table
+    joint_idx = (y_true * n_cls + y_base) * n_cls + y_treat
+    cell_counts = np.bincount(joint_idx, minlength=n_cls ** 3).astype(np.float64)
+    cell_probs = cell_counts / float(n)
+
     rng = np.random.default_rng(seed)
-    idx = rng.integers(0, n, size=(n_resamples, n))
-    yt_b = y_true[idx]
-    yb_b = y_base[idx]
-    ytreat_b = y_treat[idx]
+    draws = rng.multinomial(n, cell_probs, size=n_resamples).reshape(n_resamples, n_cls, n_cls, n_cls).astype(np.float64)
 
-    delta_acc_samples = (ytreat_b == yt_b).mean(axis=1) - (yb_b == yt_b).mean(axis=1)
+    # Marginalized 3x3 confusion matrices for baseline (true, base) and treatment (true, treat)
+    cm_base = draws.sum(axis=3)
+    cm_treat = draws.sum(axis=2)
 
-    def _boot_macro_f1(yp: np.ndarray) -> np.ndarray:
-        f1_sum = np.zeros(n_resamples, dtype=np.float64)
-        for c_idx in range(len(CANONICAL_CLASSES)):
-            t_m = yt_b == c_idx
-            p_m = yp == c_idx
-            tp = (t_m & p_m).sum(axis=1).astype(np.float64)
-            fp = ((~t_m) & p_m).sum(axis=1).astype(np.float64)
-            fn = (t_m & (~p_m)).sum(axis=1).astype(np.float64)
-            denom = 2.0 * tp + fp + fn
-            f1_sum += np.where(denom > 0, (2.0 * tp) / np.where(denom > 0, denom, 1.0), 0.0)
-        return f1_sum / len(CANONICAL_CLASSES)
+    acc_base = np.trace(cm_base, axis1=1, axis2=2) / float(n)
+    acc_treat = np.trace(cm_treat, axis1=1, axis2=2) / float(n)
+    delta_acc_samples = acc_treat - acc_base
 
-    delta_f1_samples = _boot_macro_f1(ytreat_b) - _boot_macro_f1(yb_b)
+    def _boot_macro_f1(cm: np.ndarray) -> np.ndarray:
+        tp = np.diagonal(cm, axis1=1, axis2=2)
+        pred_tot = cm.sum(axis=1)
+        true_tot = cm.sum(axis=2)
+        denom = pred_tot + true_tot
+        f1_c = np.where(denom > 0, (2.0 * tp) / np.where(denom > 0, denom, 1.0), 0.0)
+        return f1_c.mean(axis=1)
+
+    delta_f1_samples = _boot_macro_f1(cm_treat) - _boot_macro_f1(cm_base)
 
     alpha = (1.0 - confidence) / 2.0
     lo_q, hi_q = alpha * 100.0, (1.0 - alpha) * 100.0
@@ -374,6 +379,8 @@ def bootstrap_eval_cis(
     """Non-parametric percentile bootstrap 95% CIs over held-out test examples (strictly in [0, 1]).
 
     Measures test-set sampling uncertainty separately from training-seed instability.
+    Uses exact Multinomial resampling over the (true, pred, escalated) contingency table so
+    5,000 resamples run in milliseconds at any sample size N.
     """
     n = len(gold_labels)
     if n == 0:
@@ -385,42 +392,35 @@ def bootstrap_eval_cis(
         }
 
     cls_to_idx = {c: i for i, c in enumerate(CANONICAL_CLASSES)}
+    n_cls = len(CANONICAL_CLASSES)
     y_true = np.array([cls_to_idx.get(g, 1) for g in gold_labels], dtype=np.int64)
     y_pred = np.array([cls_to_idx.get(p, 1) for p in preds], dtype=np.int64)
-    esc_arr = np.array(esc_flags, dtype=np.float64)
-    corr_arr = (y_true == y_pred).astype(np.float64)
+    esc_int = np.array([1 if e else 0 for e in esc_flags], dtype=np.int64)
+
+    cell_idx = (y_true * n_cls + y_pred) * 2 + esc_int
+    cell_counts = np.bincount(cell_idx, minlength=(n_cls * n_cls * 2)).astype(np.float64)
+    cell_probs = cell_counts / float(n)
 
     rng = np.random.default_rng(seed)
-    idx = rng.integers(0, n, size=(n_resamples, n))
+    draws = rng.multinomial(n, cell_probs, size=n_resamples).reshape(n_resamples, n_cls, n_cls, 2).astype(np.float64)
 
-    # Fast vectorized bootstrap for accuracy and escalation rate rho
-    acc_samples = corr_arr[idx].mean(axis=1)
-    rho_samples = esc_arr[idx].mean(axis=1)
+    cm = draws.sum(axis=3)  # (n_resamples, n_cls, n_cls)
+    acc_samples = np.trace(cm, axis1=1, axis2=2) / float(n)
+    rho_samples = draws[:, :, :, 1].sum(axis=(1, 2)) / float(n)
 
-    # Vectorized per-class TP / FP / FN for exact Macro-F1 and Balanced Accuracy
-    f1_sum = np.zeros(n_resamples, dtype=np.float64)
-    recall_sum = np.zeros(n_resamples, dtype=np.float64)
-    present_classes = np.zeros(n_resamples, dtype=np.float64)
-    yt_boot = y_true[idx]
-    yp_boot = y_pred[idx]
-    for c_idx in range(len(CANONICAL_CLASSES)):
-        t_mask = yt_boot == c_idx
-        p_mask = yp_boot == c_idx
-        tp = (t_mask & p_mask).sum(axis=1).astype(np.float64)
-        fp = ((~t_mask) & p_mask).sum(axis=1).astype(np.float64)
-        fn = (t_mask & (~p_mask)).sum(axis=1).astype(np.float64)
-        denom_f1 = 2.0 * tp + fp + fn
-        f1_c = np.where(denom_f1 > 0, (2.0 * tp) / np.where(denom_f1 > 0, denom_f1, 1.0), 0.0)
-        f1_sum += f1_c
-        denom_rec = tp + fn
-        rec_c = np.where(denom_rec > 0, tp / np.where(denom_rec > 0, denom_rec, 1.0), 0.0)
-        recall_sum += rec_c
-        present_classes += (denom_rec > 0).astype(np.float64)
+    tp = np.diagonal(cm, axis1=1, axis2=2)
+    pred_tot = cm.sum(axis=1)
+    true_tot = cm.sum(axis=2)
+    denom_f1 = pred_tot + true_tot
+    f1_c = np.where(denom_f1 > 0, (2.0 * tp) / np.where(denom_f1 > 0, denom_f1, 1.0), 0.0)
+    macro_f1_samples = f1_c.mean(axis=1)
 
-    macro_f1_samples = f1_sum / len(CANONICAL_CLASSES)
+    present = (true_tot > 0).astype(np.float64)
+    rec_c = np.where(true_tot > 0, tp / np.where(true_tot > 0, true_tot, 1.0), 0.0)
+    present_cnt = present.sum(axis=1)
     bal_acc_samples = np.where(
-        present_classes > 0,
-        recall_sum / np.where(present_classes > 0, present_classes, 1.0),
+        present_cnt > 0,
+        rec_c.sum(axis=1) / np.where(present_cnt > 0, present_cnt, 1.0),
         0.0,
     )
 
