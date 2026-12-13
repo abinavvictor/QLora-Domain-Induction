@@ -1,7 +1,7 @@
 # QLoRA Domain Induction — Boundary-Constrained Agentic Chargeback Resolution (Sentinel Recover v2)
 
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776AB?logo=python&logoColor=white)](pyproject.toml)
-[![Tests](https://img.shields.io/badge/tests-36%20passed-2ea44f)](tests/)
+[![Tests](https://img.shields.io/badge/tests-37%20passed-2ea44f)](tests/)
 [![Dataset: CFPB CC0](https://img.shields.io/badge/dataset-CFPB%20CC0%20Public%20Domain-0A66C2)](artifacts/cfpb_splits/cfpb_split_manifest.json)
 [![PEFT / QLoRA](https://img.shields.io/badge/PEFT%20%2F%20QLoRA-4--bit%20NF4%20%2B%20CPU%20LoRA-FF6F00)](src/training/qlora_trainer.py)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](pyproject.toml)
@@ -43,10 +43,10 @@ Every component in this repository exists to solve a concrete failure mode of re
 - **How it impacted the project:** Verified the **CC0 1.0 Public Domain** license of the U.S. Consumer Financial Protection Bureau (CFPB) Consumer Complaint Database and built a streaming, leak-free ingestion pipeline (`450` unique real financial complaints with scrubbed consumer narratives and real company closure outcomes across credit cards, checking/savings, and money transfers), strictly stripping all outcome columns from prompts and locking `D_eval` with SHA-256.
 - **Situation without it:** Every metric in the repository would remain a closed-loop test of a synthetic seeder with zero external validity to real human-written dispute narratives or ambiguous institutional outcomes.
 
-### 6. Statistical Rigor: Feature-Leakage Audit, TF-IDF+LogReg Baselines, Paired Bootstrap CIs, Risk-Coverage Curves & Pre-Registered 7B Plan (`src/evaluation/cfpb_baselines.py`, `scripts/run_cfpb_learnability_study.py`, `docs/PRE_REGISTRATION_7B_PLAN.md`)
-- **Why we used it:** A fine-tuned LLM only matters relative to strong classical and prompted baselines (`TF-IDF + Logistic Regression`, deterministic rules, untuned zero-shot, few-shot), with strict metadata-leakage auditing (including testing `company` identity IN vs. OUT), **test-set sampling uncertainty** (5,000-resample percentile & paired-difference bootstrap 95% CIs strictly bounded in `[0, 1]`) separated cleanly from **training-seed instability** (per-seed values), **risk-coverage curves (`AURC`)** pairing selective accuracy with coverage, **Holm-Bonferroni FWER correction** across exploratory comparisons, and a **commit-timestamped pre-registration plan** committed *before* running the 7B GPU experiment.
-- **How it impacted the project:** Auditing `company` identity caught a `+12.19 pp` cross-bank shortcut (`0.4536 -> 0.5755`) and showed that in the realistic single-institution setting (`company` excluded), **consumer narratives carry the primary modest learnable signal** (`0.5295` acc / `0.5101` Macro-F1 / `AURC = 0.3678` on balanced `N = 1,239`, beating `rules_baseline` by `+8.39 pp`, paired boot CI `[+0.044, +0.122]`, $p_{\text{Holm}} = 1.3 \times 10^{-4}$; and achieving `AURC = 0.1909` with `84.3%` selective accuracy at `20%` coverage on natural `N = 1,498`). Simultaneously, power analysis on the undertrained `N = 45` (`0.16`-epoch) 0.5B pilot exposed template dilution and hardcoded confidence gaming—leading directly to our upgraded **concise-target + calibrated verdict log-prob + full-epoch** GPU pipeline and pre-registered 7B go/no-go bar.
-- **Situation without it:** Cross-bank `company` identity shortcuts would masquerade as narrative understanding, selective accuracy at low coverage (`17%`) would look inflated without a risk-coverage curve, underpowered `N = 45` checks would be misread as "no effect", and post-hoc seed selection would invalidate confirmatory claims.
+### 6. Statistical Rigor: Two-Layer Leakage Audit (Metadata + Inline Bank Names), TF-IDF+LogReg Baselines, Paired Bootstrap CIs, Risk-Coverage vs. Naive Majority & Pre-Registered 7B Plan (`src/evaluation/cfpb_baselines.py`, `scripts/run_cfpb_learnability_study.py`, `docs/PRE_REGISTRATION_7B_PLAN.md`)
+- **Why we used it:** A fine-tuned LLM only matters relative to strong classical and prompted baselines (`TF-IDF + Logistic Regression`, deterministic rules, untuned zero-shot, few-shot), with two-layer leakage auditing (`company` metadata IN vs. OUT **and** inline bank names inside narrative text masked to `[INSTITUTION]`), **test-set sampling uncertainty** (5,000-resample percentile & paired-difference bootstrap 95% CIs strictly bounded in `[0, 1]`) separated cleanly from **training-seed instability** (per-seed values), **risk-coverage curves (`AURC` and `10% / 20%` selective accuracy compared directly against the naive majority-class constant-risk reference)**, **Holm-Bonferroni FWER correction**, and a **commit-timestamped pre-registration plan** (`Amendment v1.1`) committed *before* running the 7B GPU experiment.
+- **How it impacted the project:** Auditing both metadata and top TF-IDF narrative coefficients caught two major cross-bank shortcuts: `company` metadata alone added `+12.19 pp` (`0.4536 -> 0.5755`), and **inline bank names inside narratives** (`PayPal`, `Chime`, `Bank of America`, `Coinbase`, `Cash App`, `Ally`, `Citibank`) accounted for **`+6.86 pp`** (`0.5295 -> 0.4609`, $p_{\text{Holm}} < 10^{-8}$) of unmasked `narrative_only` accuracy! After `[INSTITUTION]` masking, linear TF-IDF leaves only modest semantic signal (`0.4609` acc / `0.4399` Macro-F1 on balanced `N = 1,239`; `0.4826` / `0.4698` combined) and on the natural split (`79.1%` `deny`, naive constant-risk `AURC = 0.2089`), masked class-balanced TF-IDF (`AURC = 0.2428`) fails to beat naive majority risk—sharpening our **Pre-Registered Amendment v1.1** primary hypothesis to **`tuned_qlora_7b (seed=42)` vs `tfidf_logreg_narrative_masked`** on `D_eval` (`N = 249`).
+- **Situation without it:** Cross-bank metadata and inline bank-name shortcuts would masquerade as narrative understanding, selective accuracy and `AURC` (`0.1909`) on skewed data would look far stronger than they really are next to the naive majority selector (`0.2089` constant risk / `79.1%` accuracy at every coverage), and testing `tuned 7B` only against `untuned 7B` would set too low a confirmatory bar.
 
 ### 7. Dual-Hardware Training & Deployment: Local CPU PEFT + Free-Tier Colab 7B/8B 4-bit NF4 + GGUF/Ollama Export (`src/training/qlora_trainer.py`, `notebooks/qlora_domain_induction_colab.ipynb`)
 - **Why we used it:** Most open-source QLoRA repos assume an expensive multi-GPU server, forcing laptop developers back to mocks—or, conversely, lock out 7B/8B GPU scaling.
@@ -91,7 +91,7 @@ flowchart LR
 | **Section VI-E Local Serving** | `src/serving/lora_server.py`, `src/models/provider.py` | `QLoRALocalProvider` (default), in-process `QLoRAPEFTProvider`, auto-discovering FastAPI hot-swappable PEFT LoRA server (`backend=auto`), and `GroqBaselineProvider` (evaluation baseline only) |
 | **Regulatory HITL Dashboard** | `src/agents/human_review.py`, `src/api/dashboard_api.py`, `src/dashboard/index.html` | Interactive compliance queue, 4-gate `v_ver` audit badges, live `/api/model-status` adapter monitor, dollar-threshold control, and resume-to-SFT flywheel |
 | **GPU Notebook & GGUF Export** | `notebooks/qlora_domain_induction_colab.ipynb` | Free-tier 16–24GB Colab T4/L4 notebook for 7B/8B 4-bit NF4 QLoRA training, `active_adapter.zip` export, **GGUF Q4_K_M + Ollama `Modelfile` export** (run 7B/8B on CPU laptops), and Step 5 real CFPB 3-seed benchmark |
-| **Formal & Integration Tests** | `tests/` | 36 automated tests covering Lemma 1, Theorem 1, Proposition 1, HITL pause/resume, SHA-256 tamper detection, QLoRA default substitution, auto-discovery, zero-leakage CFPB splits, error bars, and McNemar statistics |
+| **Formal & Integration Tests** | `tests/` | 37 automated tests covering Lemma 1, Theorem 1, Proposition 1, HITL pause/resume, SHA-256 tamper detection, QLoRA default substitution, auto-discovery, zero-leakage CFPB splits, inline bank-name masking, naive AURC reference, error bars, and McNemar statistics |
 
 ---
 
@@ -114,60 +114,78 @@ To eliminate synthetic-generator circularity and test real generalization on uns
 
 ---
 
-### Feature Leakage Audit & Company-Identity Policy
+### Feature Leakage Audit & Company-Identity Policy (Metadata + Inline Narrative Masking)
 
-All post-submission / outcome-consequence columns are **strictly excluded** from every prompt, rule, and classical feature matrix. In addition, we explicitly audited `company` identity (IN vs. OUT) because a single-institution auditor model would not normally use rival bank names as predictive features:
+All post-submission / outcome-consequence columns are **strictly excluded** from every prompt, rule, and classical feature matrix. In addition, we audited institution-identity leakage at **two levels**—structured `company` metadata AND inline bank names written inside consumer narratives—because a single-institution auditor cannot use cross-bank identity shortcuts:
 
-| Category | Exact CFPB Columns | Included in Primary Single-Issuer Setting? |
+| Category | Exact CFPB Columns / Processing | Included in Primary Single-Issuer Setting? |
 |---|---|---|
-| **Consumer Narrative** | `consumer_complaint_narrative` (scrubbed `XXXX`, capped at 420 chars) | **Yes** |
+| **Consumer Narrative (Masked)** | `consumer_complaint_narrative` (scrubbed `XXXX`, **inline bank/institution names masked to `[INSTITUTION]`**, capped at 420 chars) | **Yes** *(unmasked sensitivity reported separately below)* |
 | **Legitimate Pre-Submission Intake Fields** | `product`, `sub_product`, `issue`, `sub_issue`, `state`, `submitted_via`, `tags` | **Yes** |
-| **Institution Identity (Sensitivity Check Only)** | `company` | **No** *(excluded by default; reported separately below to quantify cross-bank policy shortcut)* |
+| **Institution Identity (Metadata & Inline Text)** | `company` column + inline mentions (`PayPal`, `Chime`, `Bank of America`, `Coinbase`, `Cash App`, `Ally`, `Citibank`, etc.) | **No** *(excluded/masked by default; quantified separately below)* |
 | **Post-Submission / Outcome Consequences** | `company_response_to_consumer`, `company_response`, `company_public_response`, `timely_response`, `consumer_disputed`, `date_sent_to_company` | **Never** *(strictly excluded; verified by unit test)* |
 
 ---
 
-### Study A: Learnability, Company-Identity Audit & Risk-Coverage Study (5-Fold Stratified CV, Retrospective / Exploratory)
+### Study A: Learnability, Two-Layer Institution-Leakage Audit & Risk-Coverage vs. Naive Majority (5-Fold Stratified CV, Retrospective / Exploratory)
 
-Before investing GPU hours in 7B/8B fine-tuning, we evaluate **TF-IDF + L2 Logistic Regression** across five feature ablations to test whether company-reported CFPB closure categories carry learnable signal in the text vs. intake metadata.  
+Before investing GPU hours in 7B/8B fine-tuning, we evaluate **TF-IDF + L2 Logistic Regression** across seven feature ablations (including `[INSTITUTION]`-masked vs. unmasked narratives) to test how much learnable signal genuinely resides in dispute semantics vs. bank identity.  
 Full machine-readable report: [`artifacts/cfpb_benchmark/cfpb_learnability_and_stats_report.json`](artifacts/cfpb_benchmark/cfpb_learnability_and_stats_report.json)
 
 > **Statistical Method Notes:**  
 > - All comparisons in Study A and Study B are **retrospective / exploratory** (analyzed before pre-registering the 7B GPU protocol in [`docs/PRE_REGISTRATION_7B_PLAN.md`](docs/PRE_REGISTRATION_7B_PLAN.md)) and use **Holm-Bonferroni FWER adjustment** alongside **5,000-resample paired bootstrap 95% CIs on differences ($\Delta\text{Acc}$, $\Delta\text{Macro-F1}$)**.  
 > - **Pooled OOF Caveat:** Pooling 5-fold out-of-fold predictions for McNemar and paired bootstrap shares training data across folds, which can make pooled $p$-values slightly optimistic relative to independent splits; per-fold accuracies and Macro-F1s are logged in the JSON report alongside pooled numbers.
 
+#### 0. Inline Narrative Company-Name Audit (Top-10 Positive TF-IDF Coefficients, Balanced `N = 1,239`)
+
+Inspecting the highest-weighted linear coefficients of unmasked `tfidf_logreg_narrative_only` revealed that **consumer narratives leak company identity directly**:
+
+| Class | Top-10 Unmasked Narrative TF-IDF Coefficients *(Bank Names Bolded)* | Top-10 `[INSTITUTION]`-Masked TF-IDF Coefficients *(Clean Domain Semantics)* |
+|---|---|---|
+| `approve` *(monetary relief)* | `00 (1.64)`, **`america (1.56)`**, **`bank america (1.54)`**, **`coinbase (1.41)`**, **`citibank (0.93)`**, `refund (0.86)`, `charge (0.82)`, `fee (0.81)`, `bank (0.76)`, `purchased (0.73)` | `00 (1.65)`, `refund (0.83)`, `charge (0.82)`, `fee (0.81)`, `claim (0.75)`, `purchased (0.74)`, `billing (0.68)`, `account xx (0.68)`, `charges (0.67)`, `charged (0.64)` |
+| `deny` *(explanation)* | **`chime (1.65)`**, **`cash app (1.26)`**, `app (0.97)`, **`imprint (0.84)`**, **`cashapp (0.82)`**, `cash (0.75)`, **`robinhood (0.67)`**, `complaint (0.65)`, `submitting (0.65)`, `requesting (0.65)` | `requesting (0.67)`, `submitting (0.65)`, `complaint (0.64)`, `paying (0.64)`, `tried (0.62)`, `transactions (0.60)`, `xxxxxxxx xxxx (0.58)`, `xx 2026 (0.58)`, `regarding (0.57)`, `funds (0.56)` |
+| `escalate` *(non-monetary)* | **`paypal (1.97)`**, **`ally (1.19)`**, `hold (1.09)`, `information (1.04)`, `xxxx account (1.00)`, **`ally bank (0.93)`**, **`navy (0.92)`**, `debt (0.91)`, `report (0.90)`, `remove (0.90)` | `hold (1.08)`, `remove (0.94)`, `application (0.93)`, `report (0.91)`, `xxxx account (0.91)`, `debt (0.91)`, `access (0.87)`, `credit (0.83)`, `credit report (0.83)`, `restriction (0.80)` |
+
+Masking inline bank names with `[INSTITUTION]` removes the institution-policy shortcut cleanly—and drops `narrative_only` accuracy by **`-6.86 pp`** (`0.5295 -> 0.4609`, paired boot CI `[-0.090, -0.048]`, $p_{\text{Holm}} < 10^{-8}$).
+
 #### 1. Expanded Balanced Real CFPB Corpus (`N = 1,239`, 5-Fold Stratified OOF CV, $\tau = 0.80$)
+**Naive Majority-Class Reference (`approve` always):** Constant accuracy **`40.4%`** at every coverage; constant risk **`AURC = 0.5964`**.
 
-| Model / Feature Ablation | Accuracy `[95% Boot CI]` | Macro-F1 `[95% Boot CI]` | Coverage @ $\tau=0.8$ | Sel. Acc @ $\tau=0.8$ | Risk-Coverage `AURC` ($\downarrow$) | Sel. Acc @ `10% / 20% / 50%` Cov |
-|---|---:|---:|---:|---:|---:|---|
-| `majority_class` (`approve`) | 0.4036 `[0.376, 0.431]` | 0.1917 `[0.182, 0.201]` | 0.0% (`0`) | — | 0.5897 | `35.5% / 39.1% / 41.1%` |
-| `rules_baseline` (deterministic) | 0.4455 `[0.419, 0.475]` | 0.3653 `[0.337, 0.395]` | 22.3% (`276`) | 0.5362 | 0.5117 | `58.9% / 54.8% / 47.6%` |
-| `tfidf_logreg_metadata_no_company` | 0.4536 `[0.426, 0.482]` | 0.4437 `[0.416, 0.472]` | 0.6% (`8`) | 0.7500 | 0.4894 | `57.3% / 55.2% / 48.6%` |
-| **`tfidf_logreg_narrative_only` (text only)** | **0.5295 `[0.503, 0.558]`** | **0.5101 `[0.482, 0.539]`** | 0.1% (`1`) | 1.0000 | **0.3678** | **`75.8% / 75.0% / 62.1%`** |
-| **`tfidf_logreg_combined_no_company`** | **0.5222 `[0.495, 0.550]`** | **0.5100 `[0.481, 0.539]`** | 3.5% (`43`) | 0.7442 | 0.3932 | `69.4% / 66.5% / 60.0%` |
-| *Sensitivity:* `metadata_with_company` | 0.5755 `[0.548, 0.603]` | 0.5622 `[0.533, 0.590]` | 14.9% (`185`) | 0.8324 | 0.2796 | `84.7% / 79.0% / 71.0%` |
-| *Sensitivity:* `combined_with_company` | 0.5924 `[0.566, 0.620]` | 0.5778 `[0.549, 0.606]` | 17.1% (`212`) | 0.8396 | 0.2641 | `87.9% / 81.5% / 73.4%` |
+| Model / Feature Ablation | Accuracy `[95% Boot CI]` | Macro-F1 `[95% Boot CI]` | `AURC` ($\downarrow$) | $\Delta\text{AURC}$ vs Naive (`0.5964`) | Sel. Acc @ `10% / 20%` Cov *(Naive = `40.4%`)* | Cov / Sel. Acc @ $\tau=0.8$ |
+|---|---:|---:|---:|---:|---|---|
+| `naive_majority_ref` (`approve`) | 0.4036 `[0.376, 0.431]` | 0.1917 `[0.182, 0.201]` | 0.5964 | `0.0000` | `40.4% / 40.4%` *(constant)* | `0.0%` / — |
+| `rules_baseline` (deterministic) | 0.4455 `[0.419, 0.475]` | 0.3653 `[0.337, 0.395]` | 0.5117 | `-0.0847` | `58.9% / 54.8%` | `22.3% (276)` / `0.536` |
+| `tfidf_logreg_metadata_no_company` | 0.4536 `[0.426, 0.482]` | 0.4437 `[0.416, 0.472]` | 0.4894 | `-0.1070` | `57.3% / 55.2%` | `0.6% (8)` / `0.750` |
+| **`tfidf_logreg_narrative_masked` (primary)** | **0.4609 `[0.433, 0.488]`** | **0.4399 `[0.411, 0.467]`** | **0.4885** | **`-0.1079`** | **`55.7% / 54.0%`** | `0.0% (0)` / — |
+| **`tfidf_logreg_combined_masked_no_company`** | **0.4826 `[0.454, 0.510]`** | **0.4698 `[0.440, 0.498]`** | **0.4558** | **`-0.1406`** | **`58.1% / 58.1%`** | `2.0% (25)` / `0.680` |
+| *Unmasked Text:* `tfidf_logreg_narrative_only` | 0.5295 `[0.503, 0.558]` | 0.5101 `[0.482, 0.539]` | 0.3678 | `-0.2286` | `75.8% / 75.0%` | `0.1% (1)` / `1.000` |
+| *Unmasked Combined:* `combined_no_company` | 0.5222 `[0.495, 0.550]` | 0.5100 `[0.481, 0.539]` | 0.3932 | `-0.2032` | `69.4% / 66.5%` | `3.5% (43)` / `0.744` |
+| *Sensitivity:* `metadata_with_company` | 0.5755 `[0.548, 0.603]` | 0.5622 `[0.533, 0.590]` | 0.2796 | `-0.3168` | `84.7% / 79.0%` | `14.9% (185)` / `0.832` |
+| *Sensitivity:* `combined_with_company` | 0.5924 `[0.566, 0.620]` | 0.5778 `[0.549, 0.606]` | 0.2641 | `-0.3323` | `87.9% / 81.5%` | `17.1% (212)` / `0.840` |
 
-**Key Paired Difference Findings (`N = 1,239`, Exploratory with Holm-Bonferroni & Paired Bootstrap 95% CIs):**
-- **Company-identity audit resolved the metadata red flag:** Adding `company` to metadata alone accounts for **`+12.19 pp`** (`95% paired boot CI [+0.094, +0.149]`, $p_{\text{Holm}} < 10^{-10}$), reflecting cross-bank closure-rate differences rather than post-submission leakage. Once `company` is excluded for single-institution realism, `metadata_no_company` (`0.4536`) is indistinguishable from `rules_baseline` (`0.4455`, $\Delta\text{Acc} = +0.0081$ `[-0.032, +0.049]`, $p_{\text{Holm}} = 1.0$).
-- **Narratives carry the primary learnable signal in the single-issuer setting:** `narrative_only` (`0.5295`) outperforms `rules_baseline` by **`+8.39 pp`** (`paired boot CI [+0.044, +0.122]`, $\Delta\text{F1} = +0.1448$ `[+0.105, +0.182]`, $p_{\text{Holm}} = 1.3 \times 10^{-4}$), and `combined_no_company` outperforms `metadata_no_company` by **`+6.86 pp`** (`[+0.046, +0.090]`, $p_{\text{Holm}} < 10^{-8}$). This **indicates modest but genuine text learnability** (`0.53` vs `0.333` balanced chance), justifying the 7B QLoRA GPU run.
-- **Borderline sensitivity note (`with_company`):** When `company` is included, `combined_with_company` edges out `metadata_with_company` by a **small effect** of `+1.69 pp` (`paired boot CI [+0.002, +0.032]`, $\Delta\text{F1} = +0.0156$ `[-0.0003, +0.031]`, raw $p = 0.0417$, **$p_{\text{Holm}} = 0.1252$ across the 9-test family**).
-- **Coverage context:** At $\tau = 0.80$, `combined_with_company` auto-resolves only **17.1% (`212 / 1,239`)** of cases (`84.0%` selective accuracy). Across the full risk-coverage curve, `narrative_only` achieves **`75.0%` selective accuracy at `20%` coverage** and **`62.1%` at `50%` coverage** (`AURC = 0.3678` vs `0.5117` for rules).
+**Honest Interpretation (`N = 1,239`, Exploratory with Holm-Bonferroni & Paired Bootstrap 95% CIs):**
+- **Two-layer bank-identity effect:** Structured `company` metadata adds **`+12.19 pp`** (`[+0.094, +0.149]`, $p_{\text{Holm}} < 10^{-10}$), and **inline bank names in narratives** add **`+6.86 pp`** (`0.5295 -> 0.4609`, paired boot CI `[-0.090, -0.048]`, $p_{\text{Holm}} < 10^{-8}$).
+- **Modest residual semantic signal after masking:** Once inline bank names are masked (`[INSTITUTION]`), `tfidf_logreg_narrative_masked` (`0.4609`) and `combined_masked_no_company` (`0.4826`) no longer beat `rules_baseline` (`0.4455`) significantly on raw accuracy (`+1.53 pp [-0.024, +0.054]`, $p_{\text{Holm}} = 0.92$; `+3.71 pp [-0.003, +0.075]`, $p_{\text{Holm}} = 0.20$), **but** both beat `rules_baseline` substantially on Macro-F1 (`+0.0746 [+0.036, +0.112]` and `+0.1045 [+0.066, +0.142]`) and improve `AURC` by `-0.108` to `-0.141` over naive majority (`0.5964`). This makes masked CFPB narratives a genuinely demanding benchmark for a 7B LLM: linear n-grams sit near `0.46–0.48`, so 7B QLoRA must either extract deeper semantic dispute structure or reveal an honest ceiling on company-reported CFPB closures.
+- **Borderline sensitivity note (`with_company`):** When `company` is included, `combined_with_company` edges out `metadata_with_company` by a small `+1.69 pp` (`[+0.002, +0.032]`, raw $p = 0.0417$, not significant after Holm across the full exploratory family).
 
 #### 2. Natural Real-World CFPB Distribution (`N = 1,498`, Zero Subsampling, 5-Fold Stratified OOF CV)
-True class prior: **`79.1%` `deny` (`1,185`) / `14.4%` `approve` (`216`) / `6.5%` `escalate` (`97`)**.
+True class prior: **`79.1%` `deny` (`1,185`) / `14.4%` `approve` (`216`) / `6.5%` `escalate` (`97`)**.  
+**Naive Majority-Class Reference (`deny` always):** Constant accuracy **`79.1%`** at every coverage; constant risk **`AURC = 0.2089`**.
 
-| Model (Natural Priors, `class_weight="balanced"` unless noted) | Accuracy `[95% Boot CI]` | Balanced Acc `[95% Boot CI]` | Macro-F1 `[95% Boot CI]` | Coverage @ $\tau=0.8$ | Sel. Acc @ $\tau=0.8$ | `AURC` ($\downarrow$) | Sel. Acc @ `10% / 20% / 50%` Cov |
-|---|---:|---:|---:|---:|---:|---:|---|
-| `majority_class` (`deny` always) | **0.7911 `[0.770, 0.812]`** | 0.3333 `[0.333, 0.333]` | 0.2944 `[0.290, 0.299]` | 0.0% (`0`) | — | 0.2151 | `76.0% / 79.3% / 78.5%` |
-| `rules_baseline` (deterministic) | 0.6602 `[0.635, 0.685]` | 0.3804 `[0.353, 0.409]` | 0.3790 `[0.349, 0.410]` | 20.1% (`301`) | 0.2027 | 0.5257 | `22.0% / 21.0% / 53.7%` |
-| `tfidf_logreg_metadata_no_company` | 0.4399 `[0.416, 0.465]` | 0.4220 `[0.386, 0.460]` | 0.3481 `[0.323, 0.374]` | 6.5% (`98`) | 0.6531 | 0.5223 | `53.3% / 52.3% / 46.3%` |
-| **`tfidf_logreg_narrative_only`** | **0.7083 `[0.686, 0.731]`** | 0.4164 `[0.387, 0.449]` | 0.4192 `[0.388, 0.452]` | 0.6% (`9`) | 1.0000 | **0.1909** | **`91.3% / 84.3% / 81.4%`** |
-| **`tfidf_logreg_combined_no_company`** | 0.6429 `[0.619, 0.668]` | 0.4718 `[0.432, 0.511]` | **0.4377 `[0.407, 0.470]`** | 12.1% (`181`) | 0.7956 | 0.2798 | `78.0% / 75.3% / 70.6%` |
-| *Sensitivity:* `combined_with_company` | 0.6662 `[0.643, 0.690]` | **0.5142 `[0.474, 0.555]`** | **0.4744 `[0.441, 0.507]`** | 28.3% (`424`) | 0.8797 | 0.1994 | `95.3% / 89.3% / 78.2%` |
-| *Unweighted:* `combined_with_company` | 0.7817 `[0.760, 0.802]` | 0.3799 `[0.358, 0.404]` | 0.3875 `[0.352, 0.424]` | 60.9% (`912`) | 0.8542 | 0.1682 | `94.0% / 91.7% / 86.2%` |
+| Model (Natural Priors, `class_weight="balanced"` unless noted) | Accuracy `[95% Boot CI]` | Macro-F1 `[95% Boot CI]` | `AURC` ($\downarrow$) | $\Delta\text{AURC}$ vs Naive (`0.2089`) | Sel. Acc @ `10% / 20%` Cov *(Naive = `79.1%`)* | Cov / Sel. Acc @ $\tau=0.8$ |
+|---|---:|---:|---:|---:|---|---|
+| `naive_majority_ref` (`deny` always) | **0.7911 `[0.770, 0.812]`** | 0.2944 `[0.290, 0.299]` | **0.2089** | `0.0000` | **`79.1% / 79.1%`** *(constant)* | `0.0%` / — |
+| `rules_baseline` (deterministic) | 0.6602 `[0.635, 0.685]` | 0.3790 `[0.349, 0.410]` | 0.5257 | `+0.3168` *(worse)* | `22.0% / 21.0%` | `20.1% (301)` / `0.203` |
+| `tfidf_logreg_metadata_no_company` | 0.4399 `[0.416, 0.465]` | 0.3481 `[0.323, 0.374]` | 0.5223 | `+0.3134` *(worse)* | `53.3% / 52.3%` | `6.5% (98)` / `0.653` |
+| **`tfidf_logreg_narrative_masked` (balanced)** | 0.6842 `[0.661, 0.708]` | 0.3656 `[0.341, 0.392]` | 0.2428 | **`+0.0339` *(worse)*** | **`77.3% / 80.0%`** | `0.1% (1)` / `1.000` |
+| **`tfidf_logreg_combined_masked_no_company` (bal.)** | 0.6268 `[0.603, 0.652]` | 0.4160 `[0.387, 0.447]` | 0.3134 | `+0.1045` *(worse)* | `74.7% / 70.3%` | `10.9% (163)` / `0.767` |
+| *Unweighted:* `narrative_masked` | 0.7911 `[0.770, 0.812]` | 0.2944 `[0.290, 0.299]` | 0.1911 | `-0.0178` *(small)* | `82.0% / 82.0%` | `54.0% (809)` / `0.822` |
+| *Unweighted:* `combined_masked_no_company` | 0.7810 `[0.760, 0.802]` | 0.3243 `[0.303, 0.349]` | 0.1747 | `-0.0342` *(modest)* | `84.7% / 83.7%` | `58.7% (879)` / `0.819` |
+| *Unmasked:* `tfidf_logreg_narrative_only` (bal.) | 0.7083 `[0.686, 0.731]` | 0.4192 `[0.388, 0.452]` | 0.1909 | **`-0.0180` *(small)*** | **`91.3% / 84.3%`** | `0.6% (9)` / `1.000` |
+| *Sensitivity:* `combined_with_company` (bal.) | 0.6662 `[0.643, 0.690]` | **0.4744 `[0.441, 0.507]`** | 0.1994 | `-0.0095` *(tiny)* | `95.3% / 89.3%` | `28.3% (424)` / `0.880` |
+| *Unweighted:* `combined_with_company` | 0.7817 `[0.760, 0.802]` | 0.3875 `[0.352, 0.424]` | **0.1127** | **`-0.0962`** | `99.3% / 95.7%` | `60.9% (912)` / `0.854` |
 
-- Under true real-world skew without `company`, `narrative_only` achieves the **lowest single-issuer `AURC` (`0.1909`)**, delivering **`91.3%` selective accuracy at `10%` coverage** and **`84.3%` at `20%` coverage**, while `combined_no_company` lifts Macro-F1 by **`+14.3` F1 points over majority class** (`paired boot CI [+0.111, +0.177]`, $p_{\text{Holm}} < 10^{-10}$) and **`+8.97` F1 points over `metadata_no_company`** (`[+0.065, +0.114]`, $p_{\text{Holm}} < 10^{-10}$).
+- **Sobering Naive-Reference Reality Check:** Always predicting `deny` already has constant risk **`0.2089`** (`79.1%` accuracy at every coverage). Consequently, unmasked `narrative_only`'s `AURC = 0.1909` is only a **small `-0.0180` (`1.8 pp`) improvement** over naive majority (`+12.2 pp` at `10%` coverage and `+5.2 pp` at `20%` coverage). Once inline bank names are masked (`[INSTITUTION]`), class-balanced `narrative_masked` drops to `AURC = 0.2428` (**worse than naive majority by `+0.0339`**, with `77.3% / 80.0%` at `10% / 20%` coverage vs `79.1%` naive), while unweighted `combined_masked_no_company` achieves a modest `-0.0342` AURC gain (`0.1747`, `84.7% / 83.7%` at `10% / 20%`) at the cost of lower Macro-F1 (`0.3243`).
 
 ---
 
@@ -203,9 +221,9 @@ True class prior: **`79.1%` `deny` (`1,185`) / `14.4%` `approve` (`216`) / `6.5%
 
 ---
 
-### Pre-Registered 7B GPU Analysis Plan & Go/No-Go Bar
+### Pre-Registered 7B GPU Analysis Plan & Go/No-Go Bar (**Amendment v1.1 — Pre-Run**)
 
-To guarantee genuine pre-specification before running the full 7B GPU benchmark, the exact analysis plan—including frozen `D_eval` SHA-256 hashes (`N = 249` balanced + `N = 301` natural), `company`-excluded single-institution feature policy, **single primary confirmatory hypothesis** (`tuned_qlora_7b seed=42` vs `base_untuned_7b` via exact two-sided McNemar at $\alpha = 0.05$ + paired bootstrap 95% CIs), exploratory Holm-Bonferroni family, and **4-part Go/No-Go success bar** (must beat `base_untuned_7b` statistically, beat `tfidf_logreg_narrative_only` / `combined_no_company` on `D_eval` & Risk-Coverage `AURC`, avoid mode collapse across all 3 seeds, and transfer to natural priors)—is locked in git prior to 7B execution at **[`docs/PRE_REGISTRATION_7B_PLAN.md`](docs/PRE_REGISTRATION_7B_PLAN.md)**.
+To guarantee genuine pre-specification before running the full 7B GPU benchmark, the exact analysis plan—including frozen `D_eval` SHA-256 hashes (`N = 249` balanced + `N = 301` natural), `company`-excluded and `[INSTITUTION]`-masked narrative feature policy, **single primary confirmatory hypothesis (`tuned_qlora_7b seed=42` vs `tfidf_logreg_narrative_masked` on `D_eval`, exact two-sided McNemar at $\alpha = 0.05$ + paired bootstrap 95% CIs)**, exploratory Holm-Bonferroni family (`base_untuned_7b`, unmasked `narrative_only`, `combined_masked_no_company`, `rules_baseline`, `few-shot`, remaining seeds), and **4-part Go/No-Go success bar** (must beat `tfidf_logreg_narrative_masked` statistically, clear the `base_untuned_7b` sanity gate, avoid mode collapse across all 3 seeds, and beat the naive majority-class constant-risk `AURC = 0.2089` and `79.1%` accuracy at `10%` and `20%` coverage on natural priors)—is locked in git prior to 7B execution at **[`docs/PRE_REGISTRATION_7B_PLAN.md`](docs/PRE_REGISTRATION_7B_PLAN.md)**.
 
 ### Methodological Limitations & Diagnostic Lessons
 
@@ -233,7 +251,7 @@ uv sync --extra qlora
 uv pip install --python .venv/Scripts/python.exe --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple torch transformers peft trl datasets accelerate safetensors
 ```
 
-### 2. Run the Full Verification & Test Suite (36 Tests)
+### 2. Run the Full Verification & Test Suite (37 Tests)
 ```bash
 uv run pytest -v
 ```

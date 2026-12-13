@@ -30,6 +30,7 @@ from sklearn.metrics import balanced_accuracy_score, f1_score
 from sklearn.model_selection import StratifiedKFold
 from sklearn.preprocessing import OneHotEncoder
 
+from src.data.cfpb_loader import build_company_mask_pattern, mask_company_names_in_narrative
 from src.evaluation.stats import mcnemar_paired_test
 from src.schema import CanonicalVerdict
 
@@ -507,8 +508,10 @@ class CFPBTfidfLogRegBaseline:
         self,
         mode: Literal[
             "narrative_only",
+            "narrative_masked",
             "metadata_no_company",
             "combined_no_company",
+            "combined_masked_no_company",
             "metadata_with_company",
             "combined_with_company",
             "metadata_only",
@@ -516,6 +519,7 @@ class CFPBTfidfLogRegBaseline:
         ] = "combined_no_company",
         class_weight: Optional[str] = "balanced",
         random_seed: int = 42,
+        mask_pattern: Optional[re.Pattern[str]] = None,
     ) -> None:
         if mode == "metadata_only":
             mode = "metadata_no_company"
@@ -524,6 +528,7 @@ class CFPBTfidfLogRegBaseline:
         self.mode = mode
         self.class_weight = class_weight
         self.random_seed = random_seed
+        self._mask_pattern = mask_pattern
         self._meta_fields = (
             CFPB_INTAKE_FIELDS_WITH_COMPANY
             if mode.endswith("_with_company")
@@ -550,16 +555,43 @@ class CFPBTfidfLogRegBaseline:
             out.append([str(m.get(k) or "None") for k in self._meta_fields])
         return out
 
+    def _extract_narratives(self, rows: Sequence[Dict[str, Any]], fit: bool) -> List[str]:
+        use_mask = self.mode in ("narrative_masked", "combined_masked_no_company")
+        if use_mask and fit and self._mask_pattern is None:
+            companies = [str((r.get("intake_meta") or {}).get("company") or "") for r in rows]
+            self._mask_pattern = build_company_mask_pattern(companies)
+        narrs: List[str] = []
+        for r in rows:
+            txt = str(r.get("narrative") or "")
+            if use_mask:
+                comp = str((r.get("intake_meta") or {}).get("company") or "")
+                txt = mask_company_names_in_narrative(txt, company_name=comp, compiled_pattern=self._mask_pattern)
+            narrs.append(txt)
+        return narrs
+
     def _featurize(self, rows: Sequence[Dict[str, Any]], fit: bool):
-        narratives = [str(r.get("narrative") or "") for r in rows]
+        narratives = self._extract_narratives(rows, fit=fit)
         meta = self._extract_meta_matrix(rows)
-        if self.mode == "narrative_only":
+        if self.mode in ("narrative_only", "narrative_masked"):
             return self._word_vec.fit_transform(narratives) if fit else self._word_vec.transform(narratives)
         if self.mode.startswith("metadata_"):
             return self._ohe.fit_transform(meta) if fit else self._ohe.transform(meta)
         x_txt = self._word_vec.fit_transform(narratives) if fit else self._word_vec.transform(narratives)
         x_meta = self._ohe.fit_transform(meta) if fit else self._ohe.transform(meta)
         return hstack([x_txt, x_meta]).tocsr()
+
+    def top_text_features(self, top_k: int = 12) -> Dict[str, List[Tuple[str, float]]]:
+        """Return highest-weight TF-IDF n-grams per class for leakage auditing."""
+        if self.mode.startswith("metadata_"):
+            return {}
+        feat_names = list(self._word_vec.get_feature_names_out())
+        n_txt = len(feat_names)
+        out: Dict[str, List[Tuple[str, float]]] = {}
+        for c_idx, cls in enumerate(self._clf.classes_):
+            coefs = self._clf.coef_[c_idx][:n_txt]
+            top_idx = np.argsort(-coefs)[:top_k]
+            out[str(cls)] = [(feat_names[int(i)], round(float(coefs[int(i)]), 4)) for i in top_idx]
+        return out
 
     def fit(self, train_rows: Sequence[Dict[str, Any]]) -> "CFPBTfidfLogRegBaseline":
         X = self._featurize(train_rows, fit=True)
@@ -639,13 +671,18 @@ def run_cfpb_learnability_cv(
         latencies_ms=[x["latency_ms"] for x in rules_raw],
     )
 
-    # 3. Out-of-fold 5-fold CV for TF-IDF + LogReg across all 5 feature ablations
-    #    (strictly auditing `company` identity IN vs OUT)
+    # 3. Out-of-fold 5-fold CV for TF-IDF + LogReg across all 7 feature ablations
+    #    (auditing both structured `company` field AND inline bank names inside narratives!)
+    all_companies = [str((r.get("intake_meta") or {}).get("company") or "") for r in records]
+    shared_mask_pat = build_company_mask_pattern(all_companies)
+
     logreg_results: Dict[str, Dict[str, Any]] = {}
     modes = (
         "narrative_only",
+        "narrative_masked",
         "metadata_no_company",
         "combined_no_company",
+        "combined_masked_no_company",
         "metadata_with_company",
         "combined_with_company",
     )
@@ -662,6 +699,7 @@ def run_cfpb_learnability_cv(
                 mode=mode,  # type: ignore[arg-type]
                 class_weight=class_weight,
                 random_seed=random_seed,
+                mask_pattern=shared_mask_pat if "masked" in mode else None,
             ).fit(tr_rows)
             p_list, l_list = model.predict_parsed(te_rows, confidence_tau=confidence_tau)
             te_gold = [gold[int(i)] for i in te_idx]
@@ -683,6 +721,32 @@ def run_cfpb_learnability_cv(
         m["cv_fold_macro_f1"] = summarize_seed_stability(fold_f1s)
         logreg_results[f"tfidf_logreg_{mode}"] = m
 
+    # Top TF-IDF coefficients audit on full dataset (unmasked vs company-masked narratives)
+    unmasked_full = CFPBTfidfLogRegBaseline(
+        mode="narrative_only", class_weight=class_weight, random_seed=random_seed
+    ).fit(records)
+    masked_full = CFPBTfidfLogRegBaseline(
+        mode="narrative_masked",
+        class_weight=class_weight,
+        random_seed=random_seed,
+        mask_pattern=shared_mask_pat,
+    ).fit(records)
+    top_coef_audit = {
+        "narrative_only_unmasked_top10": unmasked_full.top_text_features(top_k=10),
+        "narrative_masked_top10": masked_full.top_text_features(top_k=10),
+    }
+
+    # Exact naive majority-class risk-coverage reference (constant risk = 1 - p_majority at every coverage)
+    naive_maj_acc = round(class_counts[majority_cls] / n, 4)
+    naive_maj_risk = round(1.0 - naive_maj_acc, 4)
+    naive_rc_ref = {
+        "majority_class": majority_cls,
+        "constant_accuracy_all_coverages": naive_maj_acc,
+        "constant_risk_aurc": naive_maj_risk,
+    }
+    for m in (maj_metrics, rules_metrics, *logreg_results.values()):
+        m["delta_aurc_vs_naive_majority"] = round(m["risk_coverage_curve"]["aurc"] - naive_maj_risk, 4)
+
     # All retrospective / exploratory pairwise comparisons (Holm-Bonferroni adjusted + paired bootstrap delta CIs)
     def _pair_cmp(base_m: Dict[str, Any], treat_m: Dict[str, Any]) -> Dict[str, Any]:
         mc = mcnemar_correctness_test(base_m["_correct_flags"], treat_m["_correct_flags"])
@@ -696,14 +760,18 @@ def run_cfpb_learnability_cv(
         return {**mc, **pb}
 
     exploratory_raw = {
+        "narrative_masked_vs_rules": _pair_cmp(rules_metrics, logreg_results["tfidf_logreg_narrative_masked"]),
+        "narrative_masked_vs_unmasked": _pair_cmp(
+            logreg_results["tfidf_logreg_narrative_only"],
+            logreg_results["tfidf_logreg_narrative_masked"],
+        ),
+        "combined_masked_no_company_vs_rules": _pair_cmp(
+            rules_metrics, logreg_results["tfidf_logreg_combined_masked_no_company"]
+        ),
         "combined_no_company_vs_rules": _pair_cmp(rules_metrics, logreg_results["tfidf_logreg_combined_no_company"]),
         "combined_no_company_vs_majority": _pair_cmp(maj_metrics, logreg_results["tfidf_logreg_combined_no_company"]),
         "narrative_only_vs_rules": _pair_cmp(rules_metrics, logreg_results["tfidf_logreg_narrative_only"]),
         "metadata_no_company_vs_rules": _pair_cmp(rules_metrics, logreg_results["tfidf_logreg_metadata_no_company"]),
-        "combined_no_company_vs_narrative_only": _pair_cmp(
-            logreg_results["tfidf_logreg_narrative_only"],
-            logreg_results["tfidf_logreg_combined_no_company"],
-        ),
         "combined_no_company_vs_metadata_no_company": _pair_cmp(
             logreg_results["tfidf_logreg_metadata_no_company"],
             logreg_results["tfidf_logreg_combined_no_company"],
@@ -739,10 +807,12 @@ def run_cfpb_learnability_cv(
             "because training folds overlap across splits, p-values are mildly optimistic relative to fully "
             "independent splits. Per-fold accuracy and Macro-F1 are also reported."
         ),
+        "naive_majority_risk_coverage_reference": naive_rc_ref,
         "feature_audit": {
             "single_institution_intake_fields_no_company": list(CFPB_LEGITIMATE_INTAKE_FIELDS),
             "cross_institution_fields_with_company": list(CFPB_INTAKE_FIELDS_WITH_COMPANY),
             "excluded_post_submission_fields": list(CFPB_EXCLUDED_POST_SUBMISSION_FIELDS),
+            "top_tfidf_coefficients": top_coef_audit,
         },
         "class_distribution": class_counts,
         "majority_class": majority_cls,

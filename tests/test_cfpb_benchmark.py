@@ -10,7 +10,9 @@ from src.data.cfpb_loader import (
     CFPB_DATASET_PROVENANCE,
     build_cfpb_splits,
     build_cfpb_user_prompt,
+    build_company_mask_pattern,
     format_cfpb_target_completion,
+    mask_company_names_in_narrative,
 )
 from src.evaluation.cfpb_baselines import (
     CFPB_EXCLUDED_POST_SUBMISSION_FIELDS,
@@ -200,8 +202,61 @@ def test_cfpb_splits_multiseed_error_bars_and_mcnemar(tmp_path) -> None:
     assert rc["aurc"] == 0.0
     assert len(rc["operating_points"]) == 6
 
-    # 3-fold CV learnability baseline (company-free + company sensitivity) runs cleanly
+    # 3-fold CV learnability baseline (company-free + masked + naive AURC reference) runs cleanly
     cv = run_cfpb_learnability_cv(records=rows, n_splits=3)
+    assert "tfidf_logreg_narrative_masked" in cv["models"]
     assert "tfidf_logreg_combined_no_company" in cv["models"]
+    assert "tfidf_logreg_combined_masked_no_company" in cv["models"]
     assert "tfidf_logreg_metadata_no_company" in cv["models"]
+    assert "naive_majority_risk_coverage_reference" in cv
+    assert "constant_risk_aurc" in cv["naive_majority_risk_coverage_reference"]
+    assert "delta_aurc_vs_naive_majority" in cv["models"]["tfidf_logreg_narrative_masked"]
+    assert "top_tfidf_coefficients" in cv["feature_audit"]
     assert "retrospective_exploratory_mcnemar_holm" in cv
+
+
+def test_inline_narrative_company_masking_and_top_coefficients() -> None:
+    pat = build_company_mask_pattern(["ZETA FINANCIAL CORP", "PAYPAL HOLDINGS, INC."])
+    raw = "I disputed a charge with Bank of America and PayPal, and Zeta never issued my refund."
+    masked = mask_company_names_in_narrative(raw, company_name="ZETA FINANCIAL CORP", compiled_pattern=pat)
+    assert "Bank of America" not in masked
+    assert "PayPal" not in masked
+    assert "Zeta" not in masked
+    assert "[INSTITUTION]" in masked
+    assert "refund" in masked
+
+    prompt = build_cfpb_user_prompt(
+        {
+            "complaint_id": "555",
+            "product": "Credit card",
+            "issue": "Billing disputes",
+            "company": "ZETA FINANCIAL CORP",
+        },
+        raw,
+        mask_company_in_narrative=True,
+        compiled_mask_pattern=pat,
+    )
+    assert "PayPal" not in prompt
+    assert "Bank of America" not in prompt
+    assert "[INSTITUTION]" in prompt
+
+    # Verify masked TF-IDF baseline exposes top_text_features without bank names
+    sample_rows = []
+    for i in range(18):
+        verdict = ("approve", "deny", "escalate")[i % 3]
+        text = {
+            "approve": f"PayPal refused my duplicate fee refund charge {i}",
+            "deny": f"Chime explained policy terms clearly for dispute {i}",
+            "escalate": f"Bank of America account hold credit report restriction {i}",
+        }[verdict]
+        sample_rows.append(
+            {
+                "intake_meta": {"company": "PayPal", "product": "Credit card", "issue": "Fees"},
+                "narrative": text,
+                "resolved_verdict": verdict,
+            }
+        )
+    clf = CFPBTfidfLogRegBaseline(mode="narrative_masked", random_seed=42).fit(sample_rows)
+    top_feats = clf.top_text_features(top_k=5)
+    all_terms = [term for cls_feats in top_feats.values() for term, _weight in cls_feats]
+    assert not any(bank in term for term in all_terms for bank in ("paypal", "chime", "america"))

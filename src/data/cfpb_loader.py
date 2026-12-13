@@ -24,7 +24,7 @@ import re
 from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import httpx
 from sklearn.model_selection import train_test_split
@@ -75,6 +75,205 @@ confidence: <0.00-1.00>
 rationale: <one concise evidence-grounded sentence citing the narrative and issue>"""
 
 
+_GENERIC_CORP_TOKENS = frozenset(
+    {
+        "bank",
+        "banking",
+        "financial",
+        "finance",
+        "group",
+        "holdings",
+        "holding",
+        "corp",
+        "corporation",
+        "company",
+        "co",
+        "inc",
+        "llc",
+        "na",
+        "national",
+        "association",
+        "services",
+        "service",
+        "solutions",
+        "credit",
+        "card",
+        "cards",
+        "usa",
+        "us",
+        "america",
+        "american",
+        "federal",
+        "union",
+        "savings",
+        "trust",
+        "capital",
+        "first",
+        "one",
+        "north",
+        "south",
+        "west",
+        "east",
+        "united",
+        "states",
+        "consumer",
+        "global",
+        "international",
+        "partners",
+        "solutions",
+        "technologies",
+        "technology",
+        "systems",
+        "payment",
+        "payments",
+        "online",
+        "digital",
+        "retail",
+        "auto",
+        "home",
+        "mortgage",
+        "loan",
+        "loans",
+        "funding",
+        "lending",
+        "the",
+        "and",
+        "of",
+        "for",
+    }
+)
+
+_COMMON_INSTITUTION_ALIASES: Tuple[str, ...] = (
+    "jpmorgan chase",
+    "jp morgan",
+    "jpmorgan",
+    "chase",
+    "bank of america",
+    "bofa",
+    "boa",
+    "wells fargo",
+    "wellsfargo",
+    "capital one",
+    "capitalone",
+    "citibank",
+    "citigroup",
+    "citi",
+    "american express",
+    "amex",
+    "discover",
+    "synchrony",
+    "barclays",
+    "barclaycard",
+    "paypal",
+    "venmo",
+    "zelle",
+    "cash app",
+    "cashapp",
+    "chime",
+    "usaa",
+    "navy federal",
+    "pnc",
+    "truist",
+    "td bank",
+    "u.s. bank",
+    "us bank",
+    "usbank",
+    "ally",
+    "sofi",
+    "goldman sachs",
+    "marcus",
+    "apple card",
+    "robinhood",
+    "coinbase",
+    "klarna",
+    "affirm",
+    "comenity",
+    "bread financial",
+    "credit one",
+    "creditone",
+    "mission lane",
+    "avant",
+    "petal",
+    "mercury",
+    "revolut",
+    "wise",
+    "transferwise",
+    "western union",
+    "moneygram",
+    "remitly",
+    "regions",
+    "huntington",
+    "keybank",
+    "fifth third",
+    "citizens bank",
+    "m&t bank",
+    "bmo",
+    "hsbc",
+    "santander",
+    "flagstar",
+    "varomoney",
+    "varo",
+    "current",
+    "dave",
+    "experian",
+    "equifax",
+    "transunion",
+    "block, inc",
+    "square",
+    "stripe",
+    "amex",
+    "b of a",
+    "cap one",
+    "capone",
+    "imprint",
+    "webbank",
+    "celtic bank",
+    "coastal community",
+    "pathward",
+    "metabank",
+    "green dot",
+    "greendot",
+    "netspend",
+)
+
+
+def build_company_mask_pattern(company_names: Sequence[str] = ()) -> re.Pattern[str]:
+    """Compile a case-insensitive regex matching known financial institution names & distinctive tokens."""
+    phrases: set[str] = set(_COMMON_INSTITUTION_ALIASES)
+    for raw in company_names:
+        name = str(raw or "").strip().lower()
+        if not name or name == "unknown":
+            continue
+        # Add full normalized name and stripped legal suffix variants
+        cleaned = re.sub(r"[^a-z0-9&.\-\s]", " ", name)
+        cleaned = re.sub(r"\s+", " ", cleaned).strip()
+        if len(cleaned) >= 4:
+            phrases.add(cleaned)
+        # Add distinctive non-generic tokens (>= 4 chars) from company names
+        for tok in re.findall(r"[a-z]{4,}", cleaned):
+            if tok not in _GENERIC_CORP_TOKENS:
+                phrases.add(tok)
+
+    # Sort longest first so multi-word phrases like "bank of america" match before shorter tokens
+    ordered = sorted(phrases, key=len, reverse=True)
+    pattern = r"(?<!\w)(?:" + "|".join(re.escape(p) for p in ordered) + r")(?!\w)"
+    return re.compile(pattern, flags=re.IGNORECASE)
+
+
+def mask_company_names_in_narrative(
+    narrative: str,
+    company_name: Optional[str] = None,
+    compiled_pattern: Optional[re.Pattern[str]] = None,
+) -> str:
+    """Replace institution names inside consumer narratives with `[INSTITUTION]`."""
+    text = str(narrative or "")
+    pat = compiled_pattern or build_company_mask_pattern([company_name] if company_name else [])
+    masked = pat.sub("[INSTITUTION]", text)
+    # Collapse repeated adjacent masks like "[INSTITUTION] [INSTITUTION]"
+    masked = re.sub(r"(\[INSTITUTION\]\s*){2,}", "[INSTITUTION] ", masked)
+    return masked.strip()
+
+
 def _clean_narrative(text: str, max_chars: int = 420) -> str:
     """Normalize whitespace and bound narrative length for deterministic tokenization."""
     cleaned = re.sub(r"\s+", " ", (text or "").strip())
@@ -97,12 +296,16 @@ def build_cfpb_user_prompt(
     narrative: str,
     rules_snapshot: str = CFPB_RULES_SNAPSHOT,
     include_company: bool = False,
+    mask_company_in_narrative: bool = True,
+    compiled_mask_pattern: Optional[re.Pattern[str]] = None,
 ) -> str:
     """Leak-free prompt containing ONLY pre-submission intake fields and scrubbed consumer narrative.
 
-    By default (`include_company=False`), excludes `company` identity so a single-institution
-    auditor model cannot rely on bank-identity shortcuts. Strictly excludes all post-submission
-    fields (`company_response`, `company_public_response`, `timely_response`, `consumer_disputed`).
+    By default (`include_company=False`, `mask_company_in_narrative=True`), excludes `company`
+    metadata AND masks inline bank/institution names inside consumer narratives with
+    `[INSTITUTION]` so a single-institution auditor cannot rely on cross-bank shortcuts.
+    Strictly excludes all post-submission fields (`company_response`, `company_public_response`,
+    `timely_response`, `consumer_disputed`).
     """
     safe_meta: Dict[str, Any] = {
         "complaint_id": intake_meta.get("complaint_id"),
@@ -116,10 +319,19 @@ def build_cfpb_user_prompt(
     }
     if include_company:
         safe_meta["company"] = intake_meta.get("company")
+    rendered_narrative = (
+        mask_company_names_in_narrative(
+            narrative,
+            company_name=str(intake_meta.get("company") or ""),
+            compiled_pattern=compiled_mask_pattern,
+        )
+        if mask_company_in_narrative
+        else narrative
+    )
     return (
         f"POLICY:\n{rules_snapshot.strip()}\n\n"
         f"INTAKE_METADATA: {json.dumps(safe_meta, sort_keys=True, ensure_ascii=False)}\n"
-        f"CONSUMER_NARRATIVE: {_clean_narrative(narrative)}\n\n"
+        f"CONSUMER_NARRATIVE: {_clean_narrative(rendered_narrative)}\n\n"
         "RESPONSE FORMAT:\n"
         "verdict: <approve|deny|escalate>\n"
         "confidence: <0.00-1.00>\n"
@@ -132,6 +344,8 @@ def build_cfpb_messages(
     narrative: str,
     few_shot_examples: Optional[List[Dict[str, Any]]] = None,
     include_company: bool = False,
+    mask_company_in_narrative: bool = True,
+    compiled_mask_pattern: Optional[re.Pattern[str]] = None,
 ) -> List[Dict[str, str]]:
     """Build chat messages (zero-shot or few-shot) identical across train and eval."""
     meta_keys = (
@@ -139,6 +353,19 @@ def build_cfpb_messages(
         if include_company
         else ("complaint_id", "product", "sub_product", "issue", "sub_issue", "state", "submitted_via", "tags")
     )
+
+    def _render_narr(text: str, meta: Dict[str, Any], max_chars: int = 420) -> str:
+        t = (
+            mask_company_names_in_narrative(
+                text,
+                company_name=str(meta.get("company") or ""),
+                compiled_pattern=compiled_mask_pattern,
+            )
+            if mask_company_in_narrative
+            else text
+        )
+        return _clean_narrative(t, max_chars=max_chars)
+
     messages: List[Dict[str, str]] = [
         {"role": "system", "content": build_cfpb_system_prompt()}
     ]
@@ -146,11 +373,17 @@ def build_cfpb_messages(
         for idx, ex in enumerate(few_shot_examples):
             # Include full POLICY once on the first example, concise metadata+narrative on subsequent turns
             ex_content = (
-                build_cfpb_user_prompt(ex["intake_meta"], ex["narrative"], include_company=include_company)
+                build_cfpb_user_prompt(
+                    ex["intake_meta"],
+                    ex["narrative"],
+                    include_company=include_company,
+                    mask_company_in_narrative=mask_company_in_narrative,
+                    compiled_mask_pattern=compiled_mask_pattern,
+                )
                 if idx == 0
                 else (
                     f"INTAKE_METADATA: {json.dumps({k: ex['intake_meta'].get(k) for k in meta_keys}, sort_keys=True, ensure_ascii=False)}\n"
-                    f"CONSUMER_NARRATIVE: {_clean_narrative(ex['narrative'], max_chars=240)}\n"
+                    f"CONSUMER_NARRATIVE: {_render_narr(ex['narrative'], ex['intake_meta'], max_chars=240)}\n"
                     "Respond with verdict, confidence, and rationale."
                 )
             )
@@ -161,7 +394,7 @@ def build_cfpb_messages(
                 "role": "user",
                 "content": (
                     f"INTAKE_METADATA: {json.dumps({k: intake_meta.get(k) for k in meta_keys}, sort_keys=True, ensure_ascii=False)}\n"
-                    f"CONSUMER_NARRATIVE: {_clean_narrative(narrative)}\n\n"
+                    f"CONSUMER_NARRATIVE: {_render_narr(narrative, intake_meta)}\n\n"
                     "RESPONSE FORMAT:\n"
                     "verdict: <approve|deny|escalate>\n"
                     "confidence: <0.00-1.00>\n"
@@ -173,7 +406,13 @@ def build_cfpb_messages(
         messages.append(
             {
                 "role": "user",
-                "content": build_cfpb_user_prompt(intake_meta, narrative, include_company=include_company),
+                "content": build_cfpb_user_prompt(
+                    intake_meta,
+                    narrative,
+                    include_company=include_company,
+                    mask_company_in_narrative=mask_company_in_narrative,
+                    compiled_mask_pattern=compiled_mask_pattern,
+                ),
             }
         )
     return messages

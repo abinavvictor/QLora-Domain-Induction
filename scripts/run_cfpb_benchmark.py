@@ -29,6 +29,7 @@ from src.data.cfpb_loader import (
     CFPB_DATASET_PROVENANCE,
     build_cfpb_messages,
     build_cfpb_splits,
+    build_company_mask_pattern,
     fetch_cfpb_complaints,
 )
 from src.evaluation.cfpb_baselines import (
@@ -37,6 +38,7 @@ from src.evaluation.cfpb_baselines import (
     evaluate_cfpb_predictions,
     holm_bonferroni_adjust,
     mcnemar_correctness_test,
+    paired_bootstrap_delta_ci,
     parse_cfpb_output,
     summarize_seed_stability,
 )
@@ -172,6 +174,8 @@ def _generate_batch_eval(
     confidence_tau: float,
     label: str,
     use_logprob_confidence: bool = True,
+    mask_company_in_narrative: bool = True,
+    compiled_mask_pattern: Any = None,
 ) -> Dict[str, Any]:
     import torch
 
@@ -185,6 +189,8 @@ def _generate_batch_eval(
             row["intake_meta"],
             row["narrative"],
             few_shot_examples=few_shot_examples,
+            mask_company_in_narrative=mask_company_in_narrative,
+            compiled_mask_pattern=compiled_mask_pattern,
         )
         prompt_text = tokenizer.apply_chat_template(
             msgs, tokenize=False, add_generation_prompt=True
@@ -257,6 +263,8 @@ def _train_one_seed(
     num_epochs: int,
     max_seq_length: int,
     concise_verdict_targets: bool = True,
+    mask_company_in_narrative: bool = True,
+    compiled_mask_pattern: Any = None,
 ) -> Dict[str, Any]:
     import torch
     from datasets import Dataset
@@ -286,8 +294,14 @@ def _train_one_seed(
     model = get_peft_model(model, peft_cfg)
 
     def _fmt(row: Dict[str, Any]) -> Dict[str, str]:
+        msgs = build_cfpb_messages(
+            row["intake_meta"],
+            row["narrative"],
+            mask_company_in_narrative=mask_company_in_narrative,
+            compiled_mask_pattern=compiled_mask_pattern,
+        )
         prompt_str = tokenizer.apply_chat_template(
-            row["messages"][:2], tokenize=False, add_generation_prompt=True
+            msgs, tokenize=False, add_generation_prompt=True
         )
         # Concise target avoids 30-token boilerplate dilution and hardcoded `confidence: 0.90`
         target_str = (
@@ -405,6 +419,7 @@ def main() -> None:
     parser.add_argument("--natural-distribution", action="store_true", help="Stream true real-world CFPB class priors (no subsampling).")
     parser.add_argument("--free-text-confidence", action="store_true", help="Use generated text confidence instead of calibrated verdict log-probs.")
     parser.add_argument("--full-template-targets", action="store_true", help="Train on full 3-line template instead of concise verdict-only targets.")
+    parser.add_argument("--unmasked-narratives", action="store_true", help="Keep raw inline bank/institution names inside consumer narratives instead of [INSTITUTION] masking.")
     parser.add_argument("--max-eval-examples", type=int, default=None, help="Optional stratified cap on D_eval.")
     parser.add_argument("--tau", type=float, default=0.80)
     parser.add_argument("--promote-best", action="store_true", help="Promote lowest val_loss seed adapter to artifacts/active_adapter.")
@@ -480,8 +495,34 @@ def main() -> None:
         flush=True,
     )
 
-    # 1b. Classical Learnability Baseline: TF-IDF + Logistic Regression (fitted strictly on D_train)
-    tfidf_clf = CFPBTfidfLogRegBaseline(mode="combined", class_weight="balanced", random_seed=42).fit(train_rows)
+    # 1b. Classical Learnability Baselines (fitted strictly on D_train; primary = narrative_masked)
+    mask_narratives = not args.unmasked_narratives
+    mask_pattern = build_company_mask_pattern(
+        [str((r.get("intake_meta") or {}).get("company") or "") for r in (train_rows + val_rows + eval_rows)]
+    )
+    tfidf_unmasked_clf = CFPBTfidfLogRegBaseline(mode="narrative_only", class_weight="balanced", random_seed=42).fit(train_rows)
+    tfidf_unmasked_parsed, tfidf_unmasked_lat = tfidf_unmasked_clf.predict_parsed(eval_rows, confidence_tau=args.tau)
+    tfidf_unmasked_metrics = evaluate_cfpb_predictions(
+        gold_labels=gold_labels,
+        parsed_outputs=tfidf_unmasked_parsed,
+        latencies_ms=tfidf_unmasked_lat,
+    )
+
+    tfidf_narr_clf = CFPBTfidfLogRegBaseline(mode="narrative_masked", class_weight="balanced", random_seed=42).fit(train_rows)
+    tfidf_narr_parsed, tfidf_narr_lat = tfidf_narr_clf.predict_parsed(eval_rows, confidence_tau=args.tau)
+    tfidf_narr_metrics = evaluate_cfpb_predictions(
+        gold_labels=gold_labels,
+        parsed_outputs=tfidf_narr_parsed,
+        latencies_ms=tfidf_narr_lat,
+    )
+    print(
+        f"[tfidf_logreg_narrative_masked] acc={tfidf_narr_metrics['accuracy']} "
+        f"(95% boot CI {tfidf_narr_metrics['accuracy_bootstrap_95ci']}) "
+        f"macro_f1={tfidf_narr_metrics['macro_f1']} aurc={tfidf_narr_metrics['risk_coverage_curve']['aurc']}",
+        flush=True,
+    )
+
+    tfidf_clf = CFPBTfidfLogRegBaseline(mode="combined_masked_no_company", class_weight="balanced", random_seed=42).fit(train_rows)
     tfidf_parsed, tfidf_lat = tfidf_clf.predict_parsed(eval_rows, confidence_tau=args.tau)
     tfidf_metrics = evaluate_cfpb_predictions(
         gold_labels=gold_labels,
@@ -489,14 +530,15 @@ def main() -> None:
         latencies_ms=tfidf_lat,
     )
     print(
-        f"[tfidf_logreg_combined] acc={tfidf_metrics['accuracy']} (95% boot CI {tfidf_metrics['accuracy_bootstrap_95ci']}) "
-        f"macro_f1={tfidf_metrics['macro_f1']} rho={tfidf_metrics['boundary_escalation_rate_rho']}",
+        f"[tfidf_logreg_combined_masked_no_company] acc={tfidf_metrics['accuracy']} "
+        f"(95% boot CI {tfidf_metrics['accuracy_bootstrap_95ci']}) "
+        f"macro_f1={tfidf_metrics['macro_f1']} aurc={tfidf_metrics['risk_coverage_curve']['aurc']}",
         flush=True,
     )
 
     use_logprob = not args.free_text_confidence
     concise_targets = not args.full_template_targets
-    mode_tag = "logprob" if use_logprob else "gen"
+    mode_tag = f"{'logprob' if use_logprob else 'gen'}_{'masked' if mask_narratives else 'raw'}"
     cache_key = f"{args.base_model}_{mode_tag}_n{len(eval_rows)}_{hash_check['sha256'][:10]}"
 
     # 2. Untuned Base Model (Zero-Shot) & 3. Few-Shot Prompted Base Model (with stage caching)
@@ -519,6 +561,8 @@ def main() -> None:
             confidence_tau=args.tau,
             label="base_untuned",
             use_logprob_confidence=use_logprob,
+            mask_company_in_narrative=mask_narratives,
+            compiled_mask_pattern=mask_pattern,
         )
         base_untuned_cache.write_text(json.dumps(base_untuned_metrics, indent=2), encoding="utf-8")
     print(
@@ -542,6 +586,8 @@ def main() -> None:
             confidence_tau=args.tau,
             label="base_prompted_fewshot",
             use_logprob_confidence=use_logprob,
+            mask_company_in_narrative=mask_narratives,
+            compiled_mask_pattern=mask_pattern,
         )
         base_fewshot_cache.write_text(json.dumps(base_fewshot_metrics, indent=2), encoding="utf-8")
     print(
@@ -584,6 +630,8 @@ def main() -> None:
                 num_epochs=args.num_epochs,
                 max_seq_length=args.max_seq_length,
                 concise_verdict_targets=concise_targets,
+                mask_company_in_narrative=mask_narratives,
+                compiled_mask_pattern=mask_pattern,
             )
             print(
                 f"[seed={seed} trained] train_loss={train_info['train_loss']} "
@@ -603,6 +651,8 @@ def main() -> None:
                 confidence_tau=args.tau,
                 label=f"tuned_seed_{seed}",
                 use_logprob_confidence=use_logprob,
+                mask_company_in_narrative=mask_narratives,
+                compiled_mask_pattern=mask_pattern,
             )
             seed_cache.write_text(
                 json.dumps({"train_info": train_info, "ev": ev}, indent=2),
@@ -646,25 +696,41 @@ def main() -> None:
         ),
     }
 
-    # ONE prespecified primary McNemar test (first prespecified seed vs base_untuned, alpha=0.05)
+    # ONE pre-registered primary McNemar test (Amendment v1.1: tuned_lora seed=42 vs tfidf_logreg_narrative_masked)
     primary_seed = args.seeds[0]
     primary_ev = seed_eval_metrics[0]
+    primary_baseline_name = "tfidf_logreg_narrative_masked" if mask_narratives else "tfidf_logreg_narrative_only"
+    primary_baseline_metrics = tfidf_narr_metrics if mask_narratives else tfidf_unmasked_metrics
     prespecified_primary = {
-        "comparison": f"tuned_lora (prespecified seed={primary_seed}) vs base_untuned on D_eval (N={len(eval_rows)})",
+        "comparison": (
+            f"tuned_lora (pre-registered seed={primary_seed}) vs {primary_baseline_name} "
+            f"on D_eval (N={len(eval_rows)})"
+        ),
         "accuracy_mcnemar": mcnemar_correctness_test(
-            base_untuned_metrics["_correct_flags"], primary_ev["_correct_flags"], alpha=0.05
+            primary_baseline_metrics["_correct_flags"], primary_ev["_correct_flags"], alpha=0.05
+        ),
+        "paired_bootstrap_delta": paired_bootstrap_delta_ci(
+            gold_labels=gold_labels,
+            baseline_preds=primary_baseline_metrics["_predictions"],
+            treatment_preds=primary_ev["_predictions"],
         ),
         "escalation_rho_mcnemar": mcnemar_paired_test(
-            base_untuned_metrics["_escalated_flags"], primary_ev["_escalated_flags"], alpha=0.05
+            primary_baseline_metrics["_escalated_flags"], primary_ev["_escalated_flags"], alpha=0.05
         ).to_dict(),
         "power_for_10pp_effect": power_analysis_mcnemar(
-            rho_baseline=0.60, rho_treatment=0.50, observed_n_eval=len(eval_rows), alpha=0.05
+            rho_baseline=0.55, rho_treatment=0.45, observed_n_eval=len(eval_rows), alpha=0.05
         ).to_dict(),
     }
 
     # All additional comparisons explicitly labeled EXPLORATORY with Holm-Bonferroni FWER correction
     exploratory_tests: Dict[str, Dict[str, Any]] = {
-        f"seed{primary_seed}_vs_tfidf_logreg": mcnemar_correctness_test(
+        f"seed{primary_seed}_vs_tfidf_narrative_unmasked": mcnemar_correctness_test(
+            tfidf_unmasked_metrics["_correct_flags"], primary_ev["_correct_flags"]
+        ),
+        f"seed{primary_seed}_vs_base_untuned": mcnemar_correctness_test(
+            base_untuned_metrics["_correct_flags"], primary_ev["_correct_flags"]
+        ),
+        f"seed{primary_seed}_vs_tfidf_combined_masked": mcnemar_correctness_test(
             tfidf_metrics["_correct_flags"], primary_ev["_correct_flags"]
         ),
         f"seed{primary_seed}_vs_rules_baseline": mcnemar_correctness_test(
@@ -673,14 +739,14 @@ def main() -> None:
         f"seed{primary_seed}_vs_base_fewshot": mcnemar_correctness_test(
             base_fewshot_metrics["_correct_flags"], primary_ev["_correct_flags"]
         ),
-        "tfidf_logreg_vs_base_untuned": mcnemar_correctness_test(
-            base_untuned_metrics["_correct_flags"], tfidf_metrics["_correct_flags"]
+        "tfidf_narrative_masked_vs_base_untuned": mcnemar_correctness_test(
+            base_untuned_metrics["_correct_flags"], tfidf_narr_metrics["_correct_flags"]
         ),
     }
     for s_idx in range(1, len(args.seeds)):
         s_id = args.seeds[s_idx]
-        exploratory_tests[f"seed{s_id}_vs_base_untuned"] = mcnemar_correctness_test(
-            base_untuned_metrics["_correct_flags"], seed_eval_metrics[s_idx]["_correct_flags"]
+        exploratory_tests[f"seed{s_id}_vs_{primary_baseline_name}"] = mcnemar_correctness_test(
+            primary_baseline_metrics["_correct_flags"], seed_eval_metrics[s_idx]["_correct_flags"]
         )
     holm_adj = holm_bonferroni_adjust(
         {k: v["p_value_two_sided_exact"] for k, v in exploratory_tests.items()}
@@ -740,13 +806,16 @@ def main() -> None:
             "undertrained_warning": actual_epochs_trained < 1.0,
             "use_logprob_confidence": use_logprob,
             "concise_verdict_targets": concise_targets,
+            "mask_company_in_narrative": mask_narratives,
             "natural_distribution": args.natural_distribution,
             "confidence_tau": args.tau,
             "seeds": args.seeds,
         },
         "baselines": {
             "rules_baseline": _strip_private(rules_metrics),
-            "tfidf_logreg_combined": _strip_private(tfidf_metrics),
+            "tfidf_logreg_narrative_only_unmasked": _strip_private(tfidf_unmasked_metrics),
+            "tfidf_logreg_narrative_masked": _strip_private(tfidf_narr_metrics),
+            "tfidf_logreg_combined_masked_no_company": _strip_private(tfidf_metrics),
             "base_untuned_zeroshot": _strip_private(base_untuned_metrics),
             "base_prompted_fewshot": _strip_private(base_fewshot_metrics),
         },
