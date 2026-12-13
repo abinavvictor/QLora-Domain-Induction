@@ -13,11 +13,16 @@ from src.data.cfpb_loader import (
     format_cfpb_target_completion,
 )
 from src.evaluation.cfpb_baselines import (
+    CFPBTfidfLogRegBaseline,
+    bootstrap_eval_cis,
     cfpb_rules_baseline,
     evaluate_cfpb_predictions,
+    holm_bonferroni_adjust,
     majority_vote_predictions,
     mcnemar_correctness_test,
     parse_cfpb_output,
+    run_cfpb_learnability_cv,
+    summarize_seed_stability,
     summarize_with_error_bars,
 )
 
@@ -148,3 +153,30 @@ def test_cfpb_splits_multiseed_error_bars_and_mcnemar(tmp_path) -> None:
     )
     assert mc["treatment_fixed_baseline_errors"] >= 13
     assert mc["statistically_significant_alpha_0_05"] is True
+
+    # Bootstrap 95% CIs are strictly bounded in [0, 1]
+    boot = bootstrap_eval_cis(
+        gold_labels=["approve", "deny", "escalate"] * 10,
+        preds=["approve", "deny", "deny"] * 10,
+        esc_flags=[False, False, True] * 10,
+        n_resamples=500,
+    )
+    for bounds in boot.values():
+        assert 0.0 <= bounds[0] <= bounds[1] <= 1.0
+
+    # Holm-Bonferroni adjustment enforces step-down monotonicity & FWER bounds
+    holm = holm_bonferroni_adjust({"a": 0.01, "b": 0.04, "c": 0.20})
+    assert holm["a"] == pytest.approx(0.03, abs=1e-6)
+    assert holm["b"] == pytest.approx(0.08, abs=1e-6)
+    assert holm["c"] == pytest.approx(0.20, abs=1e-6)
+
+    # Seed stability separates per-seed values cleanly
+    stab = summarize_seed_stability([0.0, 0.0, 0.7333])
+    assert stab["per_seed_values"] == [0.0, 0.0, 0.7333]
+    assert stab["min"] == 0.0 and stab["max"] == 0.7333
+
+    # 5-fold CV learnability baseline (TF-IDF + LogReg) runs cleanly
+    cv = run_cfpb_learnability_cv(records=rows, n_splits=3)
+    assert "tfidf_logreg_combined" in cv["models"]
+    assert "prespecified_primary_mcnemar" in cv
+    assert "exploratory_mcnemar_holm_bonferroni" in cv

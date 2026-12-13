@@ -32,14 +32,15 @@ from src.data.cfpb_loader import (
     fetch_cfpb_complaints,
 )
 from src.evaluation.cfpb_baselines import (
+    CFPBTfidfLogRegBaseline,
     cfpb_rules_baseline,
     evaluate_cfpb_predictions,
-    majority_vote_predictions,
+    holm_bonferroni_adjust,
     mcnemar_correctness_test,
     parse_cfpb_output,
-    summarize_with_error_bars,
+    summarize_seed_stability,
 )
-from src.evaluation.stats import mcnemar_paired_test
+from src.evaluation.stats import mcnemar_paired_test, power_analysis_mcnemar
 from src.training.config import BASE_MODEL_PRESETS, QLoRAHyperparams
 
 
@@ -130,6 +131,37 @@ def _load_base_model_and_tokenizer(model_id: str, use_cuda: bool):
     return model, tok
 
 
+def _calibrated_verdict_confidence(
+    model: Any,
+    tokenizer: Any,
+    prompt_text: str,
+) -> Tuple[str, float, Dict[str, float]]:
+    """Compute calibrated next-token softmax probability over {approve, deny, escalate}.
+
+    Appends the prefix `verdict: ` to the assistant turn so confidence fed into v_ver
+    reflects true model probability rather than memorized free-text `confidence: 0.90`.
+    """
+    import torch
+
+    prefix = prompt_text + "verdict: "
+    inputs = tokenizer(prefix, return_tensors="pt").to(model.device)
+    with torch.no_grad():
+        logits = model(**inputs).logits[0, -1, :]
+
+    class_logits: Dict[str, float] = {}
+    for cls in ("approve", "deny", "escalate"):
+        ids = tokenizer.encode(cls, add_special_tokens=False)
+        if not ids:
+            ids = tokenizer.encode(" " + cls, add_special_tokens=False)
+        class_logits[cls] = float(logits[ids[0]].item())
+
+    vals = torch.tensor(list(class_logits.values()), dtype=torch.float32)
+    probs = torch.softmax(vals, dim=0).tolist()
+    prob_map = {cls: round(float(p), 4) for cls, p in zip(class_logits.keys(), probs)}
+    best_cls = max(prob_map.items(), key=lambda kv: kv[1])[0]
+    return best_cls, prob_map[best_cls], prob_map
+
+
 def _generate_batch_eval(
     *,
     model: Any,
@@ -139,6 +171,7 @@ def _generate_batch_eval(
     max_new_tokens: int,
     confidence_tau: float,
     label: str,
+    use_logprob_confidence: bool = True,
 ) -> Dict[str, Any]:
     import torch
 
@@ -158,17 +191,31 @@ def _generate_batch_eval(
         )
         inputs = tokenizer(prompt_text, return_tensors="pt").to(model.device)
         t0 = time.perf_counter()
-        with torch.no_grad():
-            out = model.generate(
-                **inputs,
-                max_new_tokens=max_new_tokens,
-                do_sample=False,
-                pad_token_id=tokenizer.eos_token_id,
+        if use_logprob_confidence:
+            best_cls, cal_conf, prob_map = _calibrated_verdict_confidence(
+                model, tokenizer, prompt_text
             )
-        elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        gen_ids = out[0][inputs["input_ids"].shape[1] :]
-        raw_text = tokenizer.decode(gen_ids, skip_special_tokens=True).strip()
-        p = parse_cfpb_output(raw_text, confidence_tau=confidence_tau)
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            raw_text = f"verdict: {best_cls}\nconfidence: {cal_conf:.4f}\nprobs: {json.dumps(prob_map)}"
+            p = {
+                "strict_valid": True,
+                "predicted_verdict": best_cls,
+                "confidence": cal_conf,
+                "confidence_passed": cal_conf >= confidence_tau,
+                "boundary_escalated": (cal_conf < confidence_tau) or (best_cls == "escalate"),
+            }
+        else:
+            with torch.no_grad():
+                out = model.generate(
+                    **inputs,
+                    max_new_tokens=max_new_tokens,
+                    do_sample=False,
+                    pad_token_id=tokenizer.eos_token_id,
+                )
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            gen_ids = out[0][inputs["input_ids"].shape[1] :]
+            raw_text = tokenizer.decode(gen_ids, skip_special_tokens=True).strip()
+            p = parse_cfpb_output(raw_text, confidence_tau=confidence_tau)
         parsed.append(p)
         latencies.append(elapsed_ms)
         if idx <= 3:
@@ -177,11 +224,12 @@ def _generate_batch_eval(
                     "complaint_id": row["complaint_id"],
                     "gold": row["resolved_verdict"],
                     "predicted": p["predicted_verdict"],
+                    "confidence": p["confidence"],
                     "strict_valid": p["strict_valid"],
                     "raw_output": raw_text[:280],
                 }
             )
-        if idx % 10 == 0 or idx == len(eval_rows):
+        if idx % 20 == 0 or idx == len(eval_rows):
             print(f"[{label}] evaluated {idx}/{len(eval_rows)} (last={elapsed_ms:.0f}ms)", flush=True)
 
     gold = [r["resolved_verdict"] for r in eval_rows]
@@ -208,6 +256,7 @@ def _train_one_seed(
     max_steps: int,
     num_epochs: int,
     max_seq_length: int,
+    concise_verdict_targets: bool = True,
 ) -> Dict[str, Any]:
     import torch
     from datasets import Dataset
@@ -240,9 +289,15 @@ def _train_one_seed(
         prompt_str = tokenizer.apply_chat_template(
             row["messages"][:2], tokenize=False, add_generation_prompt=True
         )
+        # Concise target avoids 30-token boilerplate dilution and hardcoded `confidence: 0.90`
+        target_str = (
+            f"verdict: {row['resolved_verdict']}{tokenizer.eos_token}"
+            if concise_verdict_targets
+            else f"{row['completion']}{tokenizer.eos_token}"
+        )
         return {
             "prompt": prompt_str,
-            "completion": f"{row['completion']}{tokenizer.eos_token}",
+            "completion": target_str,
         }
 
     train_items = [_fmt(r) for r in train_rows]
@@ -343,10 +398,13 @@ def main() -> None:
     parser.add_argument("--lora-r", type=int, default=8)
     parser.add_argument("--lora-alpha", type=int, default=16)
     parser.add_argument("--learning-rate", type=float, default=2e-4)
-    parser.add_argument("--max-steps", type=int, default=30, help="Optimizer steps per seed (-1 = full epochs).")
+    parser.add_argument("--max-steps", type=int, default=-1, help="Optimizer steps per seed (-1 = full multi-epoch training, recommended).")
     parser.add_argument("--num-epochs", type=int, default=3)
-    parser.add_argument("--max-seq-length", type=int, default=384)
-    parser.add_argument("--max-new-tokens", type=int, default=64)
+    parser.add_argument("--max-seq-length", type=int, default=704)
+    parser.add_argument("--max-new-tokens", type=int, default=48)
+    parser.add_argument("--natural-distribution", action="store_true", help="Stream true real-world CFPB class priors (no subsampling).")
+    parser.add_argument("--free-text-confidence", action="store_true", help="Use generated text confidence instead of calibrated verdict log-probs.")
+    parser.add_argument("--full-template-targets", action="store_true", help="Train on full 3-line template instead of concise verdict-only targets.")
     parser.add_argument("--max-eval-examples", type=int, default=None, help="Optional stratified cap on D_eval.")
     parser.add_argument("--tau", type=float, default=0.80)
     parser.add_argument("--promote-best", action="store_true", help="Promote lowest val_loss seed adapter to artifacts/active_adapter.")
@@ -357,8 +415,12 @@ def main() -> None:
 
     manifest_path = args.splits_dir / "cfpb_split_manifest.json"
     if args.force_refetch or not manifest_path.exists():
-        print(f"Fetching real CFPB complaints ({args.per_class_limit}/class) from public API v1...", flush=True)
-        raw = fetch_cfpb_complaints(per_class_limit=args.per_class_limit)
+        print(f"Fetching real CFPB complaints (natural={args.natural_distribution})...", flush=True)
+        raw = fetch_cfpb_complaints(
+            per_class_limit=args.per_class_limit,
+            total_limit=args.per_class_limit * 3,
+            natural_distribution=args.natural_distribution,
+        )
         print(f"Fetched {len(raw)} raw CFPB complaints with narratives.", flush=True)
         manifest = build_cfpb_splits(raw_records=raw, output_dir=args.splits_dir)
         print("Built SHA-256 hash-locked CFPB splits:", json.dumps(manifest["split_sizes"]), flush=True)
@@ -418,6 +480,25 @@ def main() -> None:
         flush=True,
     )
 
+    # 1b. Classical Learnability Baseline: TF-IDF + Logistic Regression (fitted strictly on D_train)
+    tfidf_clf = CFPBTfidfLogRegBaseline(mode="combined", class_weight="balanced", random_seed=42).fit(train_rows)
+    tfidf_parsed, tfidf_lat = tfidf_clf.predict_parsed(eval_rows, confidence_tau=args.tau)
+    tfidf_metrics = evaluate_cfpb_predictions(
+        gold_labels=gold_labels,
+        parsed_outputs=tfidf_parsed,
+        latencies_ms=tfidf_lat,
+    )
+    print(
+        f"[tfidf_logreg_combined] acc={tfidf_metrics['accuracy']} (95% boot CI {tfidf_metrics['accuracy_bootstrap_95ci']}) "
+        f"macro_f1={tfidf_metrics['macro_f1']} rho={tfidf_metrics['boundary_escalation_rate_rho']}",
+        flush=True,
+    )
+
+    use_logprob = not args.free_text_confidence
+    concise_targets = not args.full_template_targets
+    mode_tag = "logprob" if use_logprob else "gen"
+    cache_key = f"{args.base_model}_{mode_tag}_n{len(eval_rows)}_{hash_check['sha256'][:10]}"
+
     # 2. Untuned Base Model (Zero-Shot) & 3. Few-Shot Prompted Base Model (with stage caching)
     base_untuned_cache = cache_dir / f"base_untuned_{cache_key}.json"
     base_fewshot_cache = cache_dir / f"base_fewshot_{cache_key}.json"
@@ -437,6 +518,7 @@ def main() -> None:
             max_new_tokens=args.max_new_tokens,
             confidence_tau=args.tau,
             label="base_untuned",
+            use_logprob_confidence=use_logprob,
         )
         base_untuned_cache.write_text(json.dumps(base_untuned_metrics, indent=2), encoding="utf-8")
     print(
@@ -459,6 +541,7 @@ def main() -> None:
             max_new_tokens=args.max_new_tokens,
             confidence_tau=args.tau,
             label="base_prompted_fewshot",
+            use_logprob_confidence=use_logprob,
         )
         base_fewshot_cache.write_text(json.dumps(base_fewshot_metrics, indent=2), encoding="utf-8")
     print(
@@ -500,6 +583,7 @@ def main() -> None:
                 max_steps=args.max_steps,
                 num_epochs=args.num_epochs,
                 max_seq_length=args.max_seq_length,
+                concise_verdict_targets=concise_targets,
             )
             print(
                 f"[seed={seed} trained] train_loss={train_info['train_loss']} "
@@ -518,6 +602,7 @@ def main() -> None:
                 max_new_tokens=args.max_new_tokens,
                 confidence_tau=args.tau,
                 label=f"tuned_seed_{seed}",
+                use_logprob_confidence=use_logprob,
             )
             seed_cache.write_text(
                 json.dumps({"train_info": train_info, "ev": ev}, indent=2),
@@ -533,100 +618,82 @@ def main() -> None:
             flush=True,
         )
 
-        # Per-seed paired McNemar tests vs every baseline
-        per_seed_mcnemar = {
-            "correctness_vs_base_untuned": mcnemar_correctness_test(
-                base_untuned_metrics["_correct_flags"], ev["_correct_flags"]
-            ),
-            "correctness_vs_base_fewshot": mcnemar_correctness_test(
-                base_fewshot_metrics["_correct_flags"], ev["_correct_flags"]
-            ),
-            "correctness_vs_rules_baseline": mcnemar_correctness_test(
-                rules_metrics["_correct_flags"], ev["_correct_flags"]
-            ),
-            "escalation_rho_vs_base_untuned": mcnemar_paired_test(
-                base_untuned_metrics["_escalated_flags"], ev["_escalated_flags"]
-            ).to_dict(),
-            "escalation_rho_vs_base_fewshot": mcnemar_paired_test(
-                base_fewshot_metrics["_escalated_flags"], ev["_escalated_flags"]
-            ).to_dict(),
-        }
-
         seed_runs.append(
             {
                 **train_info,
                 "eval_metrics": _strip_private(ev),
-                "paired_mcnemar": per_seed_mcnemar,
             }
         )
         seed_eval_metrics.append(ev)
 
-    # Aggregate error bars across seeds (mean +/- std & 95% t-CI)
+    # Separate training-seed stability (per-seed values + mean/SD) from test-set bootstrap CIs
     tuned_summary = {
         "n_seeds": len(args.seeds),
         "seeds": args.seeds,
-        "train_loss": summarize_with_error_bars([r["train_loss"] for r in seed_runs]),
-        "val_loss": summarize_with_error_bars([r["val_loss"] for r in seed_runs]),
-        "accuracy": summarize_with_error_bars([m["accuracy"] for m in seed_eval_metrics]),
-        "macro_f1": summarize_with_error_bars([m["macro_f1"] for m in seed_eval_metrics]),
-        "strict_format_validity_rate": summarize_with_error_bars(
+        "train_loss": summarize_seed_stability([r["train_loss"] for r in seed_runs]),
+        "val_loss": summarize_seed_stability([r["val_loss"] for r in seed_runs]),
+        "accuracy": summarize_seed_stability([m["accuracy"] for m in seed_eval_metrics]),
+        "balanced_accuracy": summarize_seed_stability([m["balanced_accuracy"] for m in seed_eval_metrics]),
+        "macro_f1": summarize_seed_stability([m["macro_f1"] for m in seed_eval_metrics]),
+        "strict_format_validity_rate": summarize_seed_stability(
             [m["strict_format_validity_rate"] for m in seed_eval_metrics]
         ),
-        "boundary_escalation_rate_rho": summarize_with_error_bars(
+        "boundary_escalation_rate_rho": summarize_seed_stability(
             [m["boundary_escalation_rate_rho"] for m in seed_eval_metrics]
         ),
-        "median_latency_ms": summarize_with_error_bars(
+        "median_latency_ms": summarize_seed_stability(
             [m["median_latency_ms"] for m in seed_eval_metrics]
         ),
     }
 
-    # Multi-seed majority-vote ensemble McNemar tests (single clean test across all seeds)
-    voted_preds = majority_vote_predictions([m["_predictions"] for m in seed_eval_metrics])
-    voted_correct = [p == g for p, g in zip(voted_preds, gold_labels)]
-    voted_esc = [
-        sum(1 for m in seed_eval_metrics if m["_escalated_flags"][i]) > len(seed_eval_metrics) / 2
-        for i in range(len(gold_labels))
-    ]
-    from sklearn.metrics import f1_score
-
-    voted_acc = round(sum(voted_correct) / len(gold_labels), 4)
-    voted_f1 = round(
-        float(
-            f1_score(
-                gold_labels,
-                voted_preds,
-                labels=["approve", "deny", "escalate"],
-                average="macro",
-                zero_division=0,
-            )
+    # ONE prespecified primary McNemar test (first prespecified seed vs base_untuned, alpha=0.05)
+    primary_seed = args.seeds[0]
+    primary_ev = seed_eval_metrics[0]
+    prespecified_primary = {
+        "comparison": f"tuned_lora (prespecified seed={primary_seed}) vs base_untuned on D_eval (N={len(eval_rows)})",
+        "accuracy_mcnemar": mcnemar_correctness_test(
+            base_untuned_metrics["_correct_flags"], primary_ev["_correct_flags"], alpha=0.05
         ),
-        4,
-    )
-    voted_rho = round(sum(voted_esc) / len(gold_labels), 4)
-
-    ensemble_mcnemar = {
-        "ensemble_accuracy": voted_acc,
-        "ensemble_macro_f1": voted_f1,
-        "ensemble_escalation_rate_rho": voted_rho,
-        "correctness_vs_base_untuned": mcnemar_correctness_test(
-            base_untuned_metrics["_correct_flags"], voted_correct
-        ),
-        "correctness_vs_base_fewshot": mcnemar_correctness_test(
-            base_fewshot_metrics["_correct_flags"], voted_correct
-        ),
-        "correctness_vs_rules_baseline": mcnemar_correctness_test(
-            rules_metrics["_correct_flags"], voted_correct
-        ),
-        "escalation_rho_vs_base_untuned": mcnemar_paired_test(
-            base_untuned_metrics["_escalated_flags"], voted_esc
+        "escalation_rho_mcnemar": mcnemar_paired_test(
+            base_untuned_metrics["_escalated_flags"], primary_ev["_escalated_flags"], alpha=0.05
         ).to_dict(),
-        "escalation_rho_vs_base_fewshot": mcnemar_paired_test(
-            base_fewshot_metrics["_escalated_flags"], voted_esc
-        ).to_dict(),
-        "escalation_rho_vs_rules_baseline": mcnemar_paired_test(
-            rules_metrics["_escalated_flags"], voted_esc
+        "power_for_10pp_effect": power_analysis_mcnemar(
+            rho_baseline=0.60, rho_treatment=0.50, observed_n_eval=len(eval_rows), alpha=0.05
         ).to_dict(),
     }
+
+    # All additional comparisons explicitly labeled EXPLORATORY with Holm-Bonferroni FWER correction
+    exploratory_tests: Dict[str, Dict[str, Any]] = {
+        f"seed{primary_seed}_vs_tfidf_logreg": mcnemar_correctness_test(
+            tfidf_metrics["_correct_flags"], primary_ev["_correct_flags"]
+        ),
+        f"seed{primary_seed}_vs_rules_baseline": mcnemar_correctness_test(
+            rules_metrics["_correct_flags"], primary_ev["_correct_flags"]
+        ),
+        f"seed{primary_seed}_vs_base_fewshot": mcnemar_correctness_test(
+            base_fewshot_metrics["_correct_flags"], primary_ev["_correct_flags"]
+        ),
+        "tfidf_logreg_vs_base_untuned": mcnemar_correctness_test(
+            base_untuned_metrics["_correct_flags"], tfidf_metrics["_correct_flags"]
+        ),
+    }
+    for s_idx in range(1, len(args.seeds)):
+        s_id = args.seeds[s_idx]
+        exploratory_tests[f"seed{s_id}_vs_base_untuned"] = mcnemar_correctness_test(
+            base_untuned_metrics["_correct_flags"], seed_eval_metrics[s_idx]["_correct_flags"]
+        )
+    holm_adj = holm_bonferroni_adjust(
+        {k: v["p_value_two_sided_exact"] for k, v in exploratory_tests.items()}
+    )
+    for k, v in exploratory_tests.items():
+        v["p_value_holm_bonferroni"] = holm_adj[k]
+        v["significant_after_holm_alpha_0_05"] = holm_adj[k] < 0.05
+
+    eff_batch = 16 if use_cuda else 2
+    steps_per_epoch = max(1, len(train_rows) // eff_batch)
+    actual_epochs_trained = (
+        round(args.max_steps / steps_per_epoch, 2) if args.max_steps > 0 else float(args.num_epochs)
+    )
 
     # Optional promotion of lowest-val-loss real-data adapter to artifacts/active_adapter
     promoted_path: Optional[str] = None
@@ -669,17 +736,24 @@ def main() -> None:
             "learning_rate": args.learning_rate,
             "max_steps": args.max_steps,
             "num_epochs": args.num_epochs,
+            "effective_epochs_trained": actual_epochs_trained,
+            "undertrained_warning": actual_epochs_trained < 1.0,
+            "use_logprob_confidence": use_logprob,
+            "concise_verdict_targets": concise_targets,
+            "natural_distribution": args.natural_distribution,
             "confidence_tau": args.tau,
             "seeds": args.seeds,
         },
         "baselines": {
             "rules_baseline": _strip_private(rules_metrics),
+            "tfidf_logreg_combined": _strip_private(tfidf_metrics),
             "base_untuned_zeroshot": _strip_private(base_untuned_metrics),
             "base_prompted_fewshot": _strip_private(base_fewshot_metrics),
         },
-        "tuned_lora_multiseed_summary": tuned_summary,
+        "tuned_lora_training_seed_stability": tuned_summary,
         "tuned_lora_per_seed_runs": seed_runs,
-        "tuned_lora_majority_vote_mcnemar": ensemble_mcnemar,
+        "prespecified_primary_mcnemar": prespecified_primary,
+        "exploratory_mcnemar_holm_bonferroni": exploratory_tests,
         "promoted_active_adapter": promoted_path,
     }
 

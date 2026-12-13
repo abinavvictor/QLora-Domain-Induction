@@ -1,0 +1,55 @@
+{
+  "provenance": {
+    "dataset_name": "CFPB Consumer Complaint Database (Real Public Complaints)",
+    "upstream_source": "https://www.consumerfinance.gov/data-research/consumer-complaints/",
+    "hf_parquet_mirror": "Mouwiya/cfpb-consumer-complaints",
+    "license": "CC0 1.0 Universal (Public Domain Dedication; U.S. Government Work 17 U.S.C. \u00a7 105)",
+    "pii_note": "Narratives pre-scrubbed by CFPB (XXXX tokens); no re-identification attempted.",
+    "caveat": "Complaints reflect consumer allegations and company-reported closure categories, not adjudicated legal findings. Mapping 'Closed with non-monetary relief' to 'escalate' is a proxy for non-monetary specialist remediation rather than a direct HITL audit label. Balanced subsampling alters natural priors, so natural-distribution evaluations are reported alongside balanced splits.",
+    "label_mapping": "approve='Closed with monetary relief', deny='Closed with explanation', escalate='Closed with non-monetary relief'"
+  },
+  "generated_at_utc": "2026-12-13T14:12:36.249803+00:00",
+  "random_seed": 42,
+  "deduplication": {
+    "input_count": 1500,
+    "output_count": 1498,
+    "removed_count": 2,
+    "similarity_threshold": 0.9,
+    "max_per_cluster": 1,
+    "clusters_formed": 1498
+  },
+  "split_sizes": {
+    "total_deduped": 1498,
+    "D_train": 973,
+    "D_val": 224,
+    "D_eval": 301
+  },
+  "class_distribution": {
+    "D_train": {
+      "deny": 770,
+      "escalate": 63,
+      "approve": 140
+    },
+    "D_val": {
+      "deny": 177,
+      "approve": 32,
+      "escalate": 15
+    },
+    "D_eval": {
+      "approve": 44,
+      "deny": 238,
+      "escalate": 19
+    }
+  },
+  "split_hashes": {
+    "D_train_sha256": "6576556e0a1dd56c4d3dc5fe6ea4207838e422c973ff4b23101a5ed623f2acd3",
+    "D_val_sha256": "f58d81a42c307d98dd2f3c6a7f57e3034d684782ea934a45da7ad014ebe46b63",
+    "D_eval_sha256": "7815de922d19580728cafaee0e73c6a73a405e5c8e534bcd0ca07b9d9e4e1472"
+  },
+  "file_paths": {
+    "raw_deduped": "artifacts\\cfpb_splits_1500_natural\\cfpb_raw_deduped.jsonl",
+    "train": "artifacts\\cfpb_splits_1500_natural\\train.jsonl",
+    "val": "artifacts\\cfpb_splits_1500_natural\\val.jsonl",
+    "eval": "artifacts\\cfpb_splits_1500_natural\\eval.jsonl"
+  }
+}

@@ -17,12 +17,18 @@ from __future__ import annotations
 
 import math
 import re
+import time
 from collections import Counter
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Literal, Optional, Sequence, Tuple
 
 import numpy as np
+from scipy.sparse import hstack
 from scipy.stats import t as student_t
-from sklearn.metrics import f1_score
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import balanced_accuracy_score, f1_score
+from sklearn.model_selection import StratifiedKFold
+from sklearn.preprocessing import OneHotEncoder
 
 from src.evaluation.stats import mcnemar_paired_test
 from src.schema import CanonicalVerdict
@@ -197,13 +203,26 @@ def evaluate_cfpb_predictions(
     }
 
     lat_arr = np.array(latencies_ms, dtype=float)
+    bal_acc = float(balanced_accuracy_score(gold_labels, preds))
+    boot = bootstrap_eval_cis(
+        gold_labels=gold_labels,
+        preds=preds,
+        esc_flags=esc_flags,
+        n_resamples=5000,
+        seed=42,
+    )
     return {
         "n_eval": n,
         "accuracy": round(sum(correct_flags) / n, 4),
+        "accuracy_bootstrap_95ci": boot["accuracy_95ci"],
+        "balanced_accuracy": round(bal_acc, 4),
+        "balanced_accuracy_bootstrap_95ci": boot["balanced_accuracy_95ci"],
         "macro_f1": round(macro_f1, 4),
+        "macro_f1_bootstrap_95ci": boot["macro_f1_95ci"],
         "per_class_f1": per_class_f1,
         "strict_format_validity_rate": round(sum(strict_flags) / n, 4),
         "boundary_escalation_rate_rho": round(sum(esc_flags) / n, 4),
+        "rho_bootstrap_95ci": boot["rho_95ci"],
         "auto_resolved_count": len(auto_pairs),
         "selective_accuracy_on_auto_resolved": (
             round(selective_acc, 4) if selective_acc is not None else None
@@ -215,6 +234,342 @@ def evaluate_cfpb_predictions(
         "_correct_flags": correct_flags,
         "_escalated_flags": esc_flags,
         "_predictions": preds,
+    }
+
+
+def bootstrap_eval_cis(
+    *,
+    gold_labels: Sequence[str],
+    preds: Sequence[str],
+    esc_flags: Sequence[bool],
+    n_resamples: int = 5000,
+    seed: int = 42,
+    confidence: float = 0.95,
+) -> Dict[str, List[float]]:
+    """Non-parametric percentile bootstrap 95% CIs over held-out test examples (strictly in [0, 1]).
+
+    Measures test-set sampling uncertainty separately from training-seed instability.
+    """
+    n = len(gold_labels)
+    if n == 0:
+        return {
+            "accuracy_95ci": [0.0, 0.0],
+            "balanced_accuracy_95ci": [0.0, 0.0],
+            "macro_f1_95ci": [0.0, 0.0],
+            "rho_95ci": [0.0, 0.0],
+        }
+
+    cls_to_idx = {c: i for i, c in enumerate(CANONICAL_CLASSES)}
+    y_true = np.array([cls_to_idx.get(g, 1) for g in gold_labels], dtype=np.int64)
+    y_pred = np.array([cls_to_idx.get(p, 1) for p in preds], dtype=np.int64)
+    esc_arr = np.array(esc_flags, dtype=np.float64)
+    corr_arr = (y_true == y_pred).astype(np.float64)
+
+    rng = np.random.default_rng(seed)
+    idx = rng.integers(0, n, size=(n_resamples, n))
+
+    # Fast vectorized bootstrap for accuracy and escalation rate rho
+    acc_samples = corr_arr[idx].mean(axis=1)
+    rho_samples = esc_arr[idx].mean(axis=1)
+
+    # Vectorized per-class TP / FP / FN for exact Macro-F1 and Balanced Accuracy
+    f1_sum = np.zeros(n_resamples, dtype=np.float64)
+    recall_sum = np.zeros(n_resamples, dtype=np.float64)
+    present_classes = np.zeros(n_resamples, dtype=np.float64)
+    yt_boot = y_true[idx]
+    yp_boot = y_pred[idx]
+    for c_idx in range(len(CANONICAL_CLASSES)):
+        t_mask = yt_boot == c_idx
+        p_mask = yp_boot == c_idx
+        tp = (t_mask & p_mask).sum(axis=1).astype(np.float64)
+        fp = ((~t_mask) & p_mask).sum(axis=1).astype(np.float64)
+        fn = (t_mask & (~p_mask)).sum(axis=1).astype(np.float64)
+        denom_f1 = 2.0 * tp + fp + fn
+        f1_c = np.where(denom_f1 > 0, (2.0 * tp) / np.where(denom_f1 > 0, denom_f1, 1.0), 0.0)
+        f1_sum += f1_c
+        denom_rec = tp + fn
+        rec_c = np.where(denom_rec > 0, tp / np.where(denom_rec > 0, denom_rec, 1.0), 0.0)
+        recall_sum += rec_c
+        present_classes += (denom_rec > 0).astype(np.float64)
+
+    macro_f1_samples = f1_sum / len(CANONICAL_CLASSES)
+    bal_acc_samples = np.where(
+        present_classes > 0,
+        recall_sum / np.where(present_classes > 0, present_classes, 1.0),
+        0.0,
+    )
+
+    alpha = (1.0 - confidence) / 2.0
+    lo_q, hi_q = alpha * 100.0, (1.0 - alpha) * 100.0
+
+    def _bounds(arr: np.ndarray) -> List[float]:
+        lo = max(0.0, min(1.0, float(np.percentile(arr, lo_q))))
+        hi = max(0.0, min(1.0, float(np.percentile(arr, hi_q))))
+        return [round(lo, 4), round(hi, 4)]
+
+    return {
+        "accuracy_95ci": _bounds(acc_samples),
+        "balanced_accuracy_95ci": _bounds(bal_acc_samples),
+        "macro_f1_95ci": _bounds(macro_f1_samples),
+        "rho_95ci": _bounds(rho_samples),
+    }
+
+
+def holm_bonferroni_adjust(p_values_by_name: Dict[str, float]) -> Dict[str, float]:
+    """Step-down Holm-Bonferroni family-wise error rate (FWER) adjustment."""
+    m = len(p_values_by_name)
+    if m == 0:
+        return {}
+    ordered = sorted(p_values_by_name.items(), key=lambda kv: kv[1])
+    adjusted: Dict[str, float] = {}
+    running_max = 0.0
+    for rank, (name, p_val) in enumerate(ordered):
+        adj = min(1.0, (m - rank) * float(p_val))
+        running_max = max(running_max, adj)
+        adjusted[name] = round(running_max, 6)
+    return adjusted
+
+
+def summarize_seed_stability(values: Sequence[float]) -> Dict[str, Any]:
+    """Report training-seed stability cleanly without unbounded Student-t CIs outside [0, 1]."""
+    arr = np.array(values, dtype=float)
+    k = len(arr)
+    mean = float(np.mean(arr))
+    std = float(np.std(arr, ddof=1)) if k > 1 else 0.0
+    return {
+        "n_seeds": k,
+        "per_seed_values": [round(float(v), 4) for v in arr],
+        "mean": round(mean, 4),
+        "std": round(std, 4),
+        "min": round(float(np.min(arr)), 4),
+        "max": round(float(np.max(arr)), 4),
+    }
+
+
+class CFPBTfidfLogRegBaseline:
+    """Fast classical learnability baseline: TF-IDF n-grams + structured metadata + L2 Logistic Regression.
+
+    Supports three feature ablations:
+      - `narrative_only`: Tests pure text learnability from consumer narratives alone
+      - `metadata_only` : Tests structured intake fields alone (product/issue/company/state/tags)
+      - `combined`      : Word+char TF-IDF narratives concatenated with one-hot intake metadata
+    """
+
+    _META_FIELDS = ("product", "sub_product", "issue", "sub_issue", "company", "state", "submitted_via", "tags")
+
+    def __init__(
+        self,
+        mode: Literal["narrative_only", "metadata_only", "combined"] = "combined",
+        c_reg: float = 1.0,
+        class_weight: Optional[str] = "balanced",
+        random_seed: int = 42,
+    ) -> None:
+        self.mode = mode
+        self.c_reg = c_reg
+        self.class_weight = class_weight
+        self.random_seed = random_seed
+        self._word_vec = TfidfVectorizer(
+            ngram_range=(1, 2),
+            sublinear_tf=True,
+            min_df=2,
+            max_features=12_000,
+            stop_words="english",
+        )
+        self._ohe = OneHotEncoder(handle_unknown="ignore")
+        self._clf = LogisticRegression(
+            C=c_reg,
+            class_weight=class_weight,
+            max_iter=1000,
+            random_state=random_seed,
+        )
+
+    def _extract_meta_matrix(self, rows: Sequence[Dict[str, Any]]) -> List[List[str]]:
+        out: List[List[str]] = []
+        for r in rows:
+            m = r.get("intake_meta") or {}
+            out.append([str(m.get(k) or "None") for k in self._META_FIELDS])
+        return out
+
+    def _featurize(self, rows: Sequence[Dict[str, Any]], fit: bool):
+        narratives = [str(r.get("narrative") or "") for r in rows]
+        meta = self._extract_meta_matrix(rows)
+        if self.mode == "narrative_only":
+            return self._word_vec.fit_transform(narratives) if fit else self._word_vec.transform(narratives)
+        if self.mode == "metadata_only":
+            return self._ohe.fit_transform(meta) if fit else self._ohe.transform(meta)
+        x_txt = self._word_vec.fit_transform(narratives) if fit else self._word_vec.transform(narratives)
+        x_meta = self._ohe.fit_transform(meta) if fit else self._ohe.transform(meta)
+        return hstack([x_txt, x_meta]).tocsr()
+
+    def fit(self, train_rows: Sequence[Dict[str, Any]]) -> "CFPBTfidfLogRegBaseline":
+        X = self._featurize(train_rows, fit=True)
+        y = [str(r["resolved_verdict"]) for r in train_rows]
+        self._clf.fit(X, y)
+        return self
+
+    def predict_parsed(
+        self,
+        eval_rows: Sequence[Dict[str, Any]],
+        confidence_tau: float = 0.80,
+    ) -> Tuple[List[Dict[str, Any]], List[float]]:
+        t0 = time.perf_counter()
+        X = self._featurize(eval_rows, fit=False)
+        probs = self._clf.predict_proba(X)
+        classes = list(self._clf.classes_)
+        total_ms = (time.perf_counter() - t0) * 1000.0
+        per_row_ms = total_ms / max(1, len(eval_rows))
+
+        parsed: List[Dict[str, Any]] = []
+        for row_probs in probs:
+            best_idx = int(np.argmax(row_probs))
+            pred = classes[best_idx]
+            conf = float(row_probs[best_idx])
+            parsed.append(
+                {
+                    "strict_valid": True,
+                    "predicted_verdict": pred,
+                    "confidence": round(conf, 4),
+                    "confidence_passed": conf >= confidence_tau,
+                    "boundary_escalated": (conf < confidence_tau) or (pred == "escalate"),
+                }
+            )
+        return parsed, [per_row_ms] * len(eval_rows)
+
+
+def run_cfpb_learnability_cv(
+    *,
+    records: Sequence[Dict[str, Any]],
+    n_splits: int = 5,
+    confidence_tau: float = 0.80,
+    random_seed: int = 42,
+    class_weight: Optional[str] = "balanced",
+) -> Dict[str, Any]:
+    """Run N-fold stratified CV over ALL records for classical baselines & feature ablations.
+
+    Prespecifies ONE primary McNemar comparison (`tfidf_logreg_combined` vs `rules_baseline`)
+    and applies Holm-Bonferroni correction across all exploratory pairwise comparisons.
+    """
+    n = len(records)
+    gold = [str(r["resolved_verdict"]) for r in records]
+    class_counts = dict(Counter(gold))
+    majority_cls = Counter(gold).most_common(1)[0][0]
+
+    skf = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=random_seed)
+    idx_arr = np.arange(n)
+
+    # 1. Majority-class reference
+    maj_parsed = [
+        {
+            "strict_valid": True,
+            "predicted_verdict": majority_cls,
+            "confidence": round(class_counts[majority_cls] / n, 4),
+            "confidence_passed": (class_counts[majority_cls] / n) >= confidence_tau,
+            "boundary_escalated": ((class_counts[majority_cls] / n) < confidence_tau) or (majority_cls == "escalate"),
+        }
+        for _ in records
+    ]
+    maj_metrics = evaluate_cfpb_predictions(gold_labels=gold, parsed_outputs=maj_parsed, latencies_ms=[0.01] * n)
+
+    # 2. Deterministic rules baseline over all N
+    rules_raw = [cfpb_rules_baseline(r) for r in records]
+    rules_parsed = [parse_cfpb_output(x["raw_output"], confidence_tau=confidence_tau) for x in rules_raw]
+    rules_metrics = evaluate_cfpb_predictions(
+        gold_labels=gold,
+        parsed_outputs=rules_parsed,
+        latencies_ms=[x["latency_ms"] for x in rules_raw],
+    )
+
+    # 3. Out-of-fold 5-fold CV for TF-IDF + LogReg across all 3 feature ablations
+    logreg_results: Dict[str, Dict[str, Any]] = {}
+    for mode in ("narrative_only", "metadata_only", "combined"):
+        oof_parsed: List[Optional[Dict[str, Any]]] = [None] * n
+        oof_lat: List[float] = [0.0] * n
+        fold_accs: List[float] = []
+        fold_f1s: List[float] = []
+
+        for tr_idx, te_idx in skf.split(idx_arr, gold):
+            tr_rows = [records[int(i)] for i in tr_idx]
+            te_rows = [records[int(i)] for i in te_idx]
+            model = CFPBTfidfLogRegBaseline(
+                mode=mode,  # type: ignore[arg-type]
+                class_weight=class_weight,
+                random_seed=random_seed,
+            ).fit(tr_rows)
+            p_list, l_list = model.predict_parsed(te_rows, confidence_tau=confidence_tau)
+            te_gold = [gold[int(i)] for i in te_idx]
+            te_preds = [p["predicted_verdict"] for p in p_list]
+            fold_accs.append(sum(a == b for a, b in zip(te_gold, te_preds)) / len(te_gold))
+            fold_f1s.append(
+                float(f1_score(te_gold, te_preds, labels=list(CANONICAL_CLASSES), average="macro", zero_division=0))
+            )
+            for pos, orig_i in enumerate(te_idx):
+                oof_parsed[int(orig_i)] = p_list[pos]
+                oof_lat[int(orig_i)] = l_list[pos]
+
+        m = evaluate_cfpb_predictions(
+            gold_labels=gold,
+            parsed_outputs=[p for p in oof_parsed if p is not None],
+            latencies_ms=oof_lat,
+        )
+        m["cv_fold_accuracy"] = summarize_seed_stability(fold_accs)
+        m["cv_fold_macro_f1"] = summarize_seed_stability(fold_f1s)
+        logreg_results[f"tfidf_logreg_{mode}"] = m
+
+    # Prespecified PRIMARY comparison (1 single test, alpha=0.05)
+    primary_test = mcnemar_correctness_test(
+        rules_metrics["_correct_flags"],
+        logreg_results["tfidf_logreg_combined"]["_correct_flags"],
+        alpha=0.05,
+    )
+
+    # EXPLORATORY comparisons with Holm-Bonferroni FWER adjustment
+    exploratory_raw = {
+        "tfidf_combined_vs_majority": mcnemar_correctness_test(
+            maj_metrics["_correct_flags"],
+            logreg_results["tfidf_logreg_combined"]["_correct_flags"],
+        ),
+        "tfidf_narrative_only_vs_rules": mcnemar_correctness_test(
+            rules_metrics["_correct_flags"],
+            logreg_results["tfidf_logreg_narrative_only"]["_correct_flags"],
+        ),
+        "tfidf_metadata_only_vs_rules": mcnemar_correctness_test(
+            rules_metrics["_correct_flags"],
+            logreg_results["tfidf_logreg_metadata_only"]["_correct_flags"],
+        ),
+        "tfidf_combined_vs_narrative_only": mcnemar_correctness_test(
+            logreg_results["tfidf_logreg_narrative_only"]["_correct_flags"],
+            logreg_results["tfidf_logreg_combined"]["_correct_flags"],
+        ),
+        "tfidf_combined_vs_metadata_only": mcnemar_correctness_test(
+            logreg_results["tfidf_logreg_metadata_only"]["_correct_flags"],
+            logreg_results["tfidf_logreg_combined"]["_correct_flags"],
+        ),
+    }
+    holm_p = holm_bonferroni_adjust(
+        {k: v["p_value_two_sided_exact"] for k, v in exploratory_raw.items()}
+    )
+    for k, v in exploratory_raw.items():
+        v["p_value_holm_bonferroni"] = holm_p[k]
+        v["significant_after_holm_alpha_0_05"] = holm_p[k] < 0.05
+
+    def _clean(d: Dict[str, Any]) -> Dict[str, Any]:
+        return {k: v for k, v in d.items() if not k.startswith("_")}
+
+    return {
+        "n_total": n,
+        "n_splits": n_splits,
+        "class_distribution": class_counts,
+        "majority_class": majority_cls,
+        "models": {
+            "majority_class": _clean(maj_metrics),
+            "rules_baseline": _clean(rules_metrics),
+            **{k: _clean(v) for k, v in logreg_results.items()},
+        },
+        "prespecified_primary_mcnemar": {
+            "comparison": "tfidf_logreg_combined vs rules_baseline (5-fold OOF accuracy)",
+            **primary_test,
+        },
+        "exploratory_mcnemar_holm_bonferroni": exploratory_raw,
     }
 
 

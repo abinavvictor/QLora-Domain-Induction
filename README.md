@@ -43,10 +43,10 @@ Every component in this repository exists to solve a concrete failure mode of re
 - **How it impacted the project:** Verified the **CC0 1.0 Public Domain** license of the U.S. Consumer Financial Protection Bureau (CFPB) Consumer Complaint Database and built a streaming, leak-free ingestion pipeline (`450` unique real financial complaints with scrubbed consumer narratives and real company closure outcomes across credit cards, checking/savings, and money transfers), strictly stripping all outcome columns from prompts and locking `D_eval` with SHA-256.
 - **Situation without it:** Every metric in the repository would remain a closed-loop test of a synthetic seeder with zero external validity to real human-written dispute narratives or ambiguous institutional outcomes.
 
-### 6. Multi-Seed Statistical Rigor: Baselines, Error Bars & Paired McNemar's Tests (`src/evaluation/cfpb_baselines.py`, `scripts/run_cfpb_benchmark.py`, `src/evaluation/stats.py`)
-- **Why we used it:** A tuned model only matters **relative to strong baselines** (deterministic rules, untuned zero-shot base, few-shot prompted base), evaluated across multiple random seeds with variance bounds and paired hypothesis testing on identical held-out cases.
-- **How it impacted the project:** Built a resumable, stage-cached 4-condition benchmark (`rules_baseline`, `base_untuned`, `base_prompted_fewshot`, and `tuned_lora` across $\ge 3$ independent seeds `42, 1337, 2026`), reporting mean ± std, 95% Student-$t$ confidence intervals, macro-F1, selective accuracy, and exact paired McNemar's tests for both verdict correctness and escalation rate $\rho$. Crucially, this rigor **exposed two genuine scientific failure modes** on 0.5B CPU runs (template-token dilution causing mode collapse despite `val_loss` dropping to `0.336`, and hardcoded SFT confidence `0.90` gaming the $\tau$ gate)—preventing misleading claims and giving a clear roadmap for calibrated log-prob confidence and 7B/8B GPU training.
-- **Situation without it:** A single lucky seed or a dropping validation loss curve would look like a breakthrough on paper while silently failing to beat a 20-line deterministic rules baseline in production.
+### 6. Multi-Seed Statistical Rigor: TF-IDF+LogReg Learnability Baseline, Bootstrap CIs & Prespecified/Holm-Bonferroni McNemar Tests (`src/evaluation/cfpb_baselines.py`, `scripts/run_cfpb_learnability_study.py`, `scripts/run_cfpb_benchmark.py`)
+- **Why we used it:** A fine-tuned LLM only matters relative to strong classical and prompted baselines (`TF-IDF + Logistic Regression`, deterministic rules, untuned zero-shot, few-shot), with **test-set sampling uncertainty** (percentile bootstrap 95% CIs strictly bounded in `[0, 1]`) separated cleanly from **training-seed instability** (per-seed values), **one prespecified primary McNemar test** (avoiding post-hoc best-seed cherry-picking), and **Holm-Bonferroni FWER correction** across exploratory comparisons.
+- **How it impacted the project:** Ran **5-fold stratified cross-validation across `N = 450`, `N = 1,239` balanced, and `N = 1,498` natural-distribution real CFPB complaints**, proving the task IS statistically learnable (`TF-IDF + LogReg` reaches **59.2% acc / 57.8% Macro-F1 / 84.0% selective acc** on `N = 1,239`, beating rules by `+14.7 pp`, $p < 10^{-12}$, and lifting natural-distribution Macro-F1 from `0.294` majority-class to `0.474` with `88.0%` selective accuracy). Simultaneously, power analysis and re-analysis of the `N = 45` / 24-step (`0.16`-epoch) 0.5B CPU pilot exposed undertraining, template-token dilution, and hardcoded SFT confidence gaming—leading directly to our upgraded **concise-target + calibrated verdict log-prob + full-epoch** GPU pipeline.
+- **Situation without it:** We would not know whether real CFPB closure categories are learnable from narratives vs. metadata at all, underpowered `N = 45` "not significant" checks would be misread as "no effect", and unbounded Student-$t$ seed intervals would mix sampling error with training variance.
 
 ### 7. Dual-Hardware Training & Deployment: Local CPU PEFT + Free-Tier Colab 7B/8B 4-bit NF4 + GGUF/Ollama Export (`src/training/qlora_trainer.py`, `notebooks/qlora_domain_induction_colab.ipynb`)
 - **Why we used it:** Most open-source QLoRA repos assume an expensive multi-GPU server, forcing laptop developers back to mocks—or, conversely, lock out 7B/8B GPU scaling.
@@ -102,56 +102,99 @@ To eliminate synthetic-generator circularity and test real generalization on uns
 ### Dataset Provenance, Terms of Use & Zero-Leakage Protocol
 - **Upstream Source:** [CFPB Consumer Complaint Database](https://www.consumerfinance.gov/data-research/consumer-complaints/) (streamed via the public Parquet mirror `Mouwiya/cfpb-consumer-complaints`).
 - **License & Terms Verified:** **CC0 1.0 Universal (Public Domain Dedication)** & U.S. Federal Government work (`17 U.S.C. § 105`). Open research and commercial use permitted without API keys.
-- **Privacy & Methodological Caveats:** Consumer narratives are pre-scrubbed of PII (`XXXX` redactions) by the CFPB; no consumer re-identification is attempted. Closure outcomes reflect company-reported resolution categories rather than adjudicated legal findings.
 - **Products Included:** `Credit card`, `Credit card or prepaid card`, `Checking or savings account`, and `Money transfer, virtual currency, or money service` (strictly filtered for real consumer narratives $\ge 80$ characters).
-- **Real Outcome Mapping (Strictly Stripped from Inputs):**
+- **Proxy Outcome Mapping (Strictly Stripped from All Inputs):**
   - `approve` $\leftarrow$ `"Closed with monetary relief"` (financial refund / monetary restitution)
   - `deny` $\leftarrow$ `"Closed with explanation"` (company defended/explained without financial relief)
-  - `escalate` $\leftarrow$ `"Closed with non-monetary relief"` (specialist non-monetary remediation, e.g., credit bureau or account correction)
-- **Zero-Leakage & Hash-Locked Splits** ([`artifacts/cfpb_splits/cfpb_split_manifest.json`](artifacts/cfpb_splits/cfpb_split_manifest.json)):
-  - **450 unique real complaints** after TF-IDF near-duplicate filtering (`clusters_formed = 450`, `0` duplicates).
-  - Stratified split: `D_train = 292` (`98` approve / `97` deny / `97` escalate), `D_val = 67` (`22 / 22 / 23`), `D_eval = 91` (`30 / 31 / 30`).
-  - Held-out `D_eval` pre-training SHA-256 lock: `d59f61cae0872376bebe46f92b2b9f9a31af57e6fd4f86bb9f0b06995161a49c`.
+  - `escalate` $\leftarrow$ `"Closed with non-monetary relief"` (proxy for non-monetary specialist remediation — see *Methodological Limitations* below)
+- **Three Hash-Locked Real CFPB Corpora:**
+  1. **Balanced Pilot Corpus (`N = 450`):** `150` per class (`D_train = 292`, `D_val = 67`, `D_eval = 91`, SHA-256 `d59f61cae0872376bebe46f92b2b9f9a31af57e6fd4f86bb9f0b06995161a49c`) — [`artifacts/cfpb_splits/cfpb_split_manifest.json`](artifacts/cfpb_splits/cfpb_split_manifest.json).
+  2. **Expanded Balanced Corpus (`N = 1,239` after TF-IDF dedup):** `500` approve / `500` deny / `239` escalate (`D_train = 805`, `D_val = 185`, `D_eval = 249`) — [`artifacts/cfpb_splits_1500_balanced/cfpb_split_manifest.json`](artifacts/cfpb_splits_1500_balanced/cfpb_split_manifest.json).
+  3. **Natural Real-World Distribution Corpus (`N = 1,498`, zero subsampling):** **`1,185` deny (79.1%) / `216` approve (14.4%) / `97` escalate (6.5%)** — [`artifacts/cfpb_splits_1500_natural/cfpb_split_manifest.json`](artifacts/cfpb_splits_1500_natural/cfpb_split_manifest.json).
 
-### Measured 3-Seed Results on Real CFPB Held-Out Data (`Qwen/Qwen2.5-0.5B-Instruct`, CPU)
+---
 
-Full machine-readable report: [`artifacts/cfpb_benchmark/cfpb_benchmark_report.json`](artifacts/cfpb_benchmark/cfpb_benchmark_report.json)  
-Setup: `Qwen/Qwen2.5-0.5B-Instruct` on CPU (`torch==2.15.0+cpu`, `transformers==5.27.1`, `peft==0.22.0`, `trl==1.20.0`), LoRA `r=8`, `alpha=16`, `target_modules=[q_proj, k_proj, v_proj, o_proj]` (`0.2264%` trainable params = `1,118,208` / `494M`), `lr=3e-4`, `completion_only_loss=True`, `24` optimizer steps/seed, **3 independent random seeds (`42, 1337, 2026`)**, evaluated on balanced `N_eval = 45` real held-out CFPB disputes (`15` per class; random chance = `0.3333`), $\tau = 0.80$.
+### Study A: High-Power Learnability & Feature-Ablation Study (5-Fold Stratified CV, TF-IDF + Logistic Regression)
 
-| Condition | Accuracy | Macro-F1 | Strict `valid(σ)` | Escalation $\rho$ | Selective Acc (Auto) | Median Latency |
-|---|---:|---:|---:|---:|---:|---:|
-| **`rules_baseline`** (deterministic, no LLM) | **0.4444** | **0.3952** | 1.000 | 0.7333 | **0.6667** (12 cases) | 0.1 ms |
-| **`base_untuned`** (zero-shot 0.5B) | 0.3556 | 0.2815 | 1.000 | 0.2222 | 0.3714 (35 cases) | 9,026 ms |
-| **`base_prompted_fewshot`** (3-shot from `D_train`) | 0.3333 | 0.1667 | 1.000 | 0.0000 | 0.3333 (45 cases) | 16,756 ms |
-| **`tuned_lora` (3-seed mean ± std)** | **0.3481 ± 0.0257** *(95% CI ± 0.0638)* | **0.2078 ± 0.0712** *(95% CI ± 0.1770)* | **1.000 ± 0.000** | **0.2444 ± 0.4234** *(95% CI ± 1.0517)* | 0.3611 | 12,541 ± 1,600 ms |
-| **`tuned_lora` (3-seed majority vote)** | 0.3333 | 0.1667 | 1.000 | 0.0000 | 0.3333 (45 cases) | — |
+Before investing GPU hours into 7B/8B fine-tuning, a crucial reviewer question is: **are company-reported CFPB closure categories actually learnable from consumer narratives and intake metadata, or is the ceiling near 40%?**  
+Full machine-readable report: [`artifacts/cfpb_benchmark/cfpb_learnability_and_stats_report.json`](artifacts/cfpb_benchmark/cfpb_learnability_and_stats_report.json)  
+All 95% confidence intervals below are **5,000-resample percentile bootstrap CIs over out-of-fold test cases** (strictly bounded in `[0, 1]`).
 
-**Per-Seed Breakdown (`tuned_lora`):**
+#### 1. Expanded Balanced Real CFPB Corpus (`N = 1,239`, 5-Fold Stratified OOF CV, $\tau = 0.80$)
 
-| Seed | `train_loss` | `val_loss` | Accuracy | Macro-F1 | Escalation $\rho$ | Predicted Class Distribution |
-|---:|---:|---:|---:|---:|---:|---|
-| `42` | `0.8567` | `0.3382` | `0.3333` | `0.1667` | `0.0000` | `deny: 45` |
-| `1337` | `0.7896` | `0.3260` | `0.3333` | `0.1667` | `0.0000` | `deny: 45` |
-| `2026` | `0.8613` | `0.3447` | `0.3778` | `0.2901` | `0.7333` | `escalate: 33, deny: 12` |
-| **Mean ± Std (95% CI)** | **0.8359 ± 0.0401** *(±0.0997)* | **0.3363 ± 0.0095** *(±0.0236)* | **0.3481 ± 0.0257** *(±0.0638)* | **0.2078 ± 0.0712** *(±0.1770)* | **0.2444 ± 0.4234** *(±1.0517)* | — |
+| Model / Feature Ablation | Accuracy `[95% Boot CI]` | Balanced Acc `[95% Boot CI]` | Macro-F1 `[95% Boot CI]` | Escalation $\rho$ `[95% Boot CI]` | Selective Acc (Auto) |
+|---|---:|---:|---:|---:|---:|
+| `majority_class` (`approve`) | 0.4036 `[0.376, 0.431]` | 0.3333 `[0.333, 0.333]` | 0.1917 `[0.182, 0.201]` | 1.0000 `[1.000, 1.000]` | — (`0`) |
+| `rules_baseline` (deterministic) | 0.4455 `[0.419, 0.475]` | 0.3869 `[0.365, 0.410]` | 0.3653 `[0.337, 0.395]` | 0.7772 `[0.754, 0.800]` | 0.5362 (`276`) |
+| `tfidf_logreg_narrative_only` (text only) | 0.5295 `[0.503, 0.558]` | 0.5130 `[0.485, 0.543]` | 0.5101 `[0.482, 0.539]` | 0.9992 `[0.998, 1.000]` | 1.0000 (`1`) |
+| `tfidf_logreg_metadata_only` (intake fields) | 0.5755 `[0.548, 0.603]` | 0.5736 `[0.544, 0.603]` | 0.5622 `[0.533, 0.590]` | 0.8507 `[0.831, 0.870]` | 0.8324 (`185`) |
+| **`tfidf_logreg_combined` (text + metadata)** | **0.5924 `[0.566, 0.620]`** | **0.5854 `[0.557, 0.615]`** | **0.5778 `[0.549, 0.606]`** | **0.8289 `[0.807, 0.849]`** | **0.8396 (`212`)** |
 
-**Paired McNemar's Tests (`N = 45`, $\alpha = 0.05$):**
+- **Prespecified Primary McNemar (`tfidf_logreg_combined` vs `rules_baseline`, `N = 1,239`):** **`+14.69 pp`** (`399` errors fixed vs `217` broken, $\chi^2 = 53.18$, exact two-sided **$p < 10^{-12}$, statistically significant**). *(Also replicated on 5-fold CV over the `N = 450` corpus: `0.5533` vs `0.3889`, `+16.44 pp`, $p = 1 \times 10^{-6}$.)*
+- **Exploratory Feature Ablations (Holm-Bonferroni corrected, `N = 1,239`):**
+  - `narrative_only` vs `rules_baseline`: `+8.39 pp` ($p_{\text{Holm}} = 7.8 \times 10^{-5}$, significant) — **real narratives alone carry substantial learnable signal**.
+  - `combined` vs `metadata_only`: `+1.69 pp` (`59` fixed vs `38` broken, $p_{\text{Holm}} = 0.0417$, significant) — **narratives add statistically significant lift on top of institutional metadata**, though structured metadata (`company`, `issue`, `product`) already drives ~57.6% of linear accuracy.
+  - **Selective Automation Validation:** Using calibrated probabilities (`P(y|x) >= 0.80`) inside $v_{\text{ver}}$ raises accuracy from **59.2% overall to 84.0%** on the 212 auto-resolved disputes.
 
-| Comparison (Treatment vs. Baseline) | Metric | $\Delta$ | Discordant Pairs ($b$ vs $c$) | Exact 2-Sided $p$ | 1-Sided $p$ | Significant? |
+#### 2. Natural Real-World CFPB Distribution (`N = 1,498`, Zero Subsampling, 5-Fold Stratified OOF CV)
+True class prior: **`79.1%` `deny` (`1,185`) / `14.4%` `approve` (`216`) / `6.5%` `escalate` (`97`)**.
+
+| Model (Natural Priors) | Accuracy `[95% Boot CI]` | Balanced Acc `[95% Boot CI]` | Macro-F1 `[95% Boot CI]` | Escalation $\rho$ `[95% Boot CI]` | Selective Acc (Auto) |
+|---|---:|---:|---:|---:|---:|
+| `majority_class` (`deny` always) | **0.7911 `[0.770, 0.812]`** | 0.3333 `[0.333, 0.333]` | 0.2944 `[0.290, 0.299]` | 1.0000 `[1.000, 1.000]` | — (`0`) |
+| `rules_baseline` (deterministic) | 0.6602 `[0.635, 0.685]` | 0.3804 `[0.353, 0.409]` | 0.3790 `[0.349, 0.410]` | 0.7991 `[0.778, 0.820]` | 0.2027 (`301`) |
+| `tfidf_logreg_combined` (unweighted) | 0.7817 `[0.760, 0.802]` | 0.3799 `[0.358, 0.404]` | 0.3875 `[0.352, 0.424]` | **0.3912 `[0.367, 0.417]`** | 0.8542 (`912`) |
+| **`tfidf_logreg_combined` (`class_weight="balanced"`)** | 0.6662 `[0.643, 0.690]` | **0.5142 `[0.474, 0.555]`** | **0.4744 `[0.441, 0.507]`** | 0.7170 `[0.694, 0.740]` | **0.8797 (`424`)** |
+
+- Under true real-world skew, raw accuracy is dominated by the `79.1%` majority class (`unweighted combined` beats `rules_baseline` by `+12.15 pp`, $p < 10^{-15}$, while trailing majority-class raw accuracy slightly at `p_Holm = 0.343`), whereas **class-balanced `tfidf_logreg_combined` lifts Macro-F1 by `+18.0` points over majority class (`0.294 -> 0.474`) and achieves `88.0%` selective precision on 424 auto-resolved disputes**.
+
+---
+
+### Study B: Undertrained CPU 0.5B Pilot (`N_eval = 45`) — Separated Bootstrap CIs, Seed Stability & Power Analysis
+
+> **Important Statistical Power & Undertraining Notice:**  
+> This initial CPU pilot (`Qwen/Qwen2.5-0.5B-Instruct`, LoRA `r=8, alpha=16`, `24` steps × effective batch `2` = **`48` examples = `0.16` epochs** of `D_train = 292`, evaluated on `N_eval = 45`) has **only 20.6% power to detect a 10 pp effect** (requires `N = 400` for 80% power) and **50.8% power for a 20 pp effect** (requires `N = 99`). At `N = 45` and $p \approx 0.35$, binomial $\text{SE} \approx 0.071$ (95% CI width $\approx \pm 0.14$). Therefore, **"not significant" here means underpowered / inconclusive—NOT evidence of no effect**, and `< 1` epoch on 0.5B does **not** yet test the full multi-epoch QLoRA hypothesis.
+
+Full re-analysis: [`artifacts/cfpb_benchmark/cfpb_learnability_and_stats_report.json`](artifacts/cfpb_benchmark/cfpb_learnability_and_stats_report.json) (`existing_split_292_train.eval_45_llm_reanalysis`).
+
+| Condition (`N_eval = 45`, Same Split `D_train = 292`) | Accuracy `[95% Test Bootstrap CI]` | Macro-F1 `[95% Test Bootstrap CI]` | Escalation $\rho$ `[95% Test Bootstrap CI]` | Selective Acc (Auto) |
+|---|---:|---:|---:|---:|
+| **`tfidf_logreg_combined`** (fitted on `D_train=292`) | **0.5333 `[0.378, 0.667]`** | **0.5260 `[0.373, 0.662]`** | 0.8444 `[0.733, 0.933]` | **0.8571** (`7`) |
+| `rules_baseline` (deterministic) | 0.4444 `[0.311, 0.578]` | 0.3952 `[0.262, 0.524]` | 0.7333 `[0.600, 0.867]` | 0.6667 (`12`) |
+| `base_untuned` (zero-shot 0.5B) | 0.3556 `[0.200, 0.511]` | 0.2815 `[0.166, 0.382]` | 0.2222 `[0.111, 0.356]` | 0.3714 (`35`) |
+| `base_prompted_fewshot` (3-shot 0.5B) | 0.3333 `[0.200, 0.467]` | 0.1667 `[0.111, 0.212]` | 0.0000 `[0.000, 0.000]` | 0.3333 (`45`) |
+| `tuned_lora` — Seed `42` *(prespecified primary)* | 0.3333 `[0.200, 0.467]` | 0.1667 `[0.111, 0.212]` | 0.0000 `[0.000, 0.000]` | 0.3333 (`45`) |
+| `tuned_lora` — Seed `1337` | 0.3333 `[0.200, 0.467]` | 0.1667 `[0.111, 0.212]` | 0.0000 `[0.000, 0.000]` | 0.3333 (`45`) |
+| `tuned_lora` — Seed `2026` | 0.3778 `[0.244, 0.511]` | 0.2901 `[0.179, 0.389]` | 0.7333 `[0.600, 0.845]` | 0.4167 (`12`) |
+
+**Separated Training-Seed Stability (0.5B Pilot, `k = 3` seeds — reported as per-seed values, never unbounded CIs outside `[0, 1]`):**
+- `train_loss`: `[0.8567, 0.7896, 0.8613]` (mean `0.8359`, SD `0.0401`) | `val_loss`: `[0.3382, 0.3260, 0.3447]` (mean `0.3363`, SD `0.0095`)
+- `accuracy`: `[0.3333, 0.3333, 0.3778]` (mean `0.3481`, SD `0.0257`)
+- `macro_f1`: `[0.1667, 0.1667, 0.2901]` (mean `0.2078`, SD `0.0712`)
+- `escalation_rho`: `[0.0000, 0.0000, 0.7333]` (bimodal across seeds due to mode collapse in 2/3 seeds)
+
+**Statistical Testing (`N = 45`, $\alpha = 0.05$ — One Prespecified Primary Test + Holm-Bonferroni Exploratory Tests):**
+
+| Type | Comparison | $\Delta$ Acc | Fixed / Broke | Exact 2-Sided $p$ | Holm-Adj $p$ | Interpretation |
 |---|---|---:|---:|---:|---:|---|
-| `tuned_lora` (majority vote) vs `base_untuned` | Verdict Accuracy | `-0.0222` | fixed `5` / broke `6` | `1.0000` | `0.7256` | **No** |
-| `tuned_lora` (majority vote) vs `base_fewshot` | Verdict Accuracy | `0.0000` | fixed `0` / broke `0` | `1.0000` | `1.0000` | **No** |
-| `tuned_lora` (majority vote) vs `rules_baseline` | Verdict Accuracy | `-0.1111` | fixed `4` / broke `9` | `0.2668` | `0.9539` | **No** *(rules higher)* |
-| `tuned_lora` (`seed=2026`, best acc) vs `base_untuned` | Verdict Accuracy | `+0.0222` | fixed `13` / broke `12` | `1.0000` | `0.5000` | **No** |
-| `tuned_lora` (`seed=2026`) vs `rules_baseline` | Verdict Accuracy | `-0.0667` | fixed `12` / broke `15` | `0.7011` | `0.7790` | **No** |
-| `tuned_lora` (majority vote) vs `base_untuned` | Escalation $\rho$ | `+0.2222` | `10` vs `0` | `0.00195` | `0.00098` | **Yes — *spurious*** (see analysis) |
+| **Prespecified Primary** | `tuned_lora (seed=42)` vs `base_untuned` | `-0.0222` | `5` / `6` | `1.0000` | — *(primary)* | Inconclusive / underpowered (`N=45`, `0.16` epochs) |
+| *Exploratory* | `tfidf_logreg_combined` vs `tuned_lora (seed=42)` | `+0.2000` | `13` / `4` | `0.0490` | `0.3433` | Classical linear model leads by 20pp (n.s. after Holm at `N=45`) |
+| *Exploratory* | `tfidf_logreg_combined` vs `base_untuned` | `+0.1778` | `14` / `6` | `0.1153` | `0.6919` | Underpowered at `N=45` (confirmed significant at `N=450` & `N=1,239`) |
+| *Exploratory* | `tuned_lora (seed=42)` vs `rules_baseline` | `-0.1111` | `4` / `9` | `0.2668` | `1.0000` | Inside `N=45` noise floor |
+| *Exploratory* | `tuned_lora (seed=1337)` vs `base_untuned` | `-0.0222` | `5` / `6` | `1.0000` | `1.0000` | Mode collapse (`deny` 45/45) |
+| *Exploratory* | `tuned_lora (seed=2026)` vs `base_untuned` | `+0.0222` | `13` / `12` | `1.0000` | `1.0000` | No detectable gain at `0.16` epochs |
 
-### Key Diagnostic Findings (Honest Scientific Reporting — Section IX)
-Running real public data across 3 seeds against strong baselines uncovered three concrete empirical lessons that synthetic-only tests hide:
+---
 
-1. **Falling `val_loss` does not guarantee held-out generalization:** Across all 3 seeds, `val_loss` fell sharply from `0.836` to `0.336 ± 0.010`, yet the 24-step 0.5B model **did not beat either `base_untuned` ($p = 1.0$) or the simple deterministic `rules_baseline` (`0.4444` acc / `0.6667` selective acc)** on real CFPB narratives.
-2. **Template-token dilution drives small-model mode collapse:** Because ~30 completion tokens were structured boilerplate while only **1 token** encoded the class label (`approve` / `deny` / `escalate`), 2 of 3 seeds collapsed to predicting `deny` for every case (`macro_f1 = 0.1667`). Scaling to 7B/8B models with full multi-epoch training (via Colab Step 5) and verdict-focused / weighted classification loss directly addresses this bottleneck.
-3. **Hardcoded SFT confidence (`confidence: 0.90`) can game the $v_{\text{ver}}$ threshold gate:** Seeds `42` and `1337` memorized `confidence: 0.90`, producing a statistically significant reduction in $\rho$ (`0.2222 -> 0.0000`, $p = 0.00098$) while auto-resolving at chance accuracy (`33.3%`). Production deployments of $v_{\text{ver}}$ should therefore derive confidence from **calibrated model token log-probabilities** (softmax over valid verdict tokens) rather than self-reported free-text confidence tokens.
+### Methodological Limitations, Diagnostic Lessons & Upgraded GPU Protocol
+
+1. **Label Validity Proxy:** Mapping CFPB `"Closed with non-monetary relief"` to `escalate` is a domain proxy for non-monetary specialist remediation (e.g., credit bureau corrections or account adjustments), not an exact ground-truth human-in-the-loop compliance audit label. Furthermore, CFPB outcomes are company-reported closure categories rather than adjudicated legal determinations.
+2. **Subsampling vs. Real-World Class Priors:** Balanced subsampling (`1:1:1`) is useful for equal-class diagnostics, but raw accuracy on a balanced subset does **not** transfer to production where `"Closed with explanation"` accounts for **79.1%** of real closures. Both balanced and natural-distribution 5-fold CV results (with Macro-F1 and Balanced Accuracy) are therefore reported side-by-side.
+3. **Undertraining & Objective Flaws Fixed for Full 7B/8B GPU Execution:** The 0.5B CPU pilot trained for only `0.16` epochs (`24` steps) on 30-token boilerplate targets with hardcoded `confidence: 0.90`, causing template-dilution mode collapse and spurious $\rho \to 0$ confidence gaming. `scripts/run_cfpb_benchmark.py` and Step 5 of [`notebooks/qlora_domain_induction_colab.ipynb`](notebooks/qlora_domain_induction_colab.ipynb) now fix all three issues by default:
+   - **Full multi-epoch training** (`--max-steps -1 --num-epochs 3` on `N = 1,239–1,500`, `D_eval >= 249`), with an automatic `undertrained_warning` flag whenever `< 1.0` epoch is run.
+   - **Concise verdict-first targets** (`verdict: <cls>`) eliminating 30-token boilerplate dilution.
+   - **Calibrated token log-probability confidence** (`softmax` over `{approve, deny, escalate}` logits after `verdict: `) so $v_{\text{ver}}$'s $\tau$ gate cannot be gamed by memorized text.
+   - **Included classical ceiling (`TF-IDF + LogReg`) + optional frontier LLM zero-shot ceiling (`--provider groq` / Llama-3.3-70B)** on the exact same SHA-256 locked split.
 
 ---
 
@@ -174,18 +217,25 @@ uv pip install --python .venv/Scripts/python.exe --index-url https://download.py
 uv run pytest -v
 ```
 
-### 3. Train a Real PEFT LoRA Adapter Locally (CPU) or Full 7B/8B 4-bit NF4 QLoRA (GPU)
+### 3. Run the Fast 5-Fold CV CFPB Learnability Study (TF-IDF + LogReg, Natural & Balanced Priors)
+```bash
+# Stream 1,500 balanced + 1,500 natural real CFPB complaints and run 5-fold CV + bootstrap CIs + Holm-Bonferroni McNemar
+uv run python -m scripts.run_cfpb_learnability_study --fetch-1500
+```
 
-#### A. Real CFPB Multi-Seed Benchmark (Recommended)
+### 4. Train a Real PEFT LoRA Adapter Locally (CPU) or Full 7B/8B 4-bit NF4 QLoRA (GPU)
+
+#### A. Real CFPB Multi-Seed LLM Benchmark (Calibrated Log-Prob Confidence & Concise Targets)
 ```bash
 # Step 1: Stream real CFPB complaints (CC0) & create SHA-256 hash-locked splits
-uv run python -m scripts.run_cfpb_benchmark --fetch-only --per-class-limit 150
+# (Add --natural-distribution to preserve true 79%/14%/7% CFPB priors)
+uv run python -m scripts.run_cfpb_benchmark --fetch-only --per-class-limit 500
 
-# Step 2 (CPU laptop — Qwen2.5-0.5B-Instruct, 3 seeds, promotes best adapter to artifacts/active_adapter/):
-uv run python -m scripts.run_cfpb_benchmark --base-model qwen25_05b --seeds 42 1337 2026 --max-steps 24 --learning-rate 3e-4 --max-eval-examples 45 --max-new-tokens 36 --promote-best
-
-# Step 2 (16-24GB GPU / Colab — Qwen2.5-7B-Instruct 4-bit NF4, 1,500 real CFPB complaints, 3 full epochs):
+# Step 2 (16-24GB GPU / Colab — Qwen2.5-7B-Instruct 4-bit NF4, 3 full epochs, 3 seeds, calibrated log-prob confidence):
 uv run python -m scripts.run_cfpb_benchmark --per-class-limit 500 --base-model qwen25_7b --seeds 42 1337 2026 --max-steps -1 --num-epochs 3 --promote-best
+
+# Step 2 (CPU laptop — Qwen2.5-0.5B-Instruct, 1+ full epochs, concise targets, promotes best adapter to artifacts/active_adapter/):
+uv run python -m scripts.run_cfpb_benchmark --base-model qwen25_05b --seeds 42 1337 2026 --max-steps -1 --num-epochs 1 --promote-best
 ```
 
 #### B. Algorithm 1 on PostgreSQL / SQLite `dispute_history`

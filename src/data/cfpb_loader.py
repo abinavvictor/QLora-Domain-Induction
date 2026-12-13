@@ -46,7 +46,10 @@ CFPB_DATASET_PROVENANCE: Dict[str, str] = {
     "pii_note": "Narratives pre-scrubbed by CFPB (XXXX tokens); no re-identification attempted.",
     "caveat": (
         "Complaints reflect consumer allegations and company-reported closure categories, "
-        "not adjudicated legal findings."
+        "not adjudicated legal findings. Mapping 'Closed with non-monetary relief' to "
+        "'escalate' is a proxy for non-monetary specialist remediation rather than a direct "
+        "HITL audit label. Balanced subsampling alters natural priors, so natural-distribution "
+        "evaluations are reported alongside balanced splits."
     ),
     "label_mapping": (
         "approve='Closed with monetary relief', "
@@ -195,6 +198,8 @@ def format_cfpb_target_completion(
 def fetch_cfpb_complaints(
     *,
     per_class_limit: int = 120,
+    total_limit: Optional[int] = None,
+    natural_distribution: bool = False,
     products: Tuple[str, ...] = (
         "Credit card",
         "Credit card or prepaid card",
@@ -202,15 +207,21 @@ def fetch_cfpb_complaints(
         "Money transfer, virtual currency, or money service",
     ),
     hf_dataset_id: str = CFPB_HF_DATASET_ID,
-    max_rows_scanned: int = 250_000,
+    max_rows_scanned: int = 500_000,
 ) -> List[Dict[str, Any]]:
-    """Stream real resolved CFPB complaints with narratives from the public CC0 Parquet mirror."""
+    """Stream real resolved CFPB complaints with narratives from the public CC0 Parquet mirror.
+
+    When `natural_distribution=True`, preserves the true real-world CFPB closure distribution
+    up to `total_limit` records (no class subsampling). When `False`, collects `per_class_limit`
+    records per closure class for class-equalized diagnostics.
+    """
     from datasets import load_dataset
 
     product_set = {p.lower() for p in products}
     counts: Dict[CanonicalVerdict, int] = {"approve": 0, "deny": 0, "escalate": 0}
     records: List[Dict[str, Any]] = []
     seen_ids: set[str] = set()
+    target_total = total_limit or (per_class_limit * 3)
 
     ds = load_dataset(hf_dataset_id, split="train", streaming=True)
     scanned = 0
@@ -227,7 +238,9 @@ def fetch_cfpb_complaints(
             src.get("company_response_to_consumer") or src.get("company_response") or ""
         ).strip()
         verdict = CFPB_RESPONSE_TO_VERDICT.get(actual_resp)
-        if verdict is None or counts[verdict] >= per_class_limit:
+        if verdict is None:
+            continue
+        if not natural_distribution and counts[verdict] >= per_class_limit:
             continue
 
         narrative_raw = src.get("consumer_complaint_narrative") or src.get("consumer_narrative")
@@ -281,7 +294,10 @@ def fetch_cfpb_complaints(
             }
         )
         counts[verdict] += 1
-        if all(c >= per_class_limit for c in counts.values()):
+        if natural_distribution:
+            if len(records) >= target_total:
+                break
+        elif all(c >= per_class_limit for c in counts.values()):
             break
 
     return records
