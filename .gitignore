@@ -24,7 +24,16 @@ checkpoints/
 adapters/
 outputs/
 artifacts/runs/
+artifacts/active_adapter/
+artifacts/hf_cache/
+artifacts/merged_model/
+artifacts/*.gguf
 artifacts/splits/*.jsonl
+artifacts/splits/split_manifest.json
+artifacts/domain_induction_summary.json
+artifacts/cfpb_splits/*.jsonl
+artifacts/cfpb_benchmark/seed_*/
+artifacts/cfpb_benchmark/stage_cache/
 !artifacts/splits/.gitkeep
 
 # IDE / OS

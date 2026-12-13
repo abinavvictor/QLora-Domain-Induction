@@ -2,22 +2,28 @@
 
 Supports seamless endpoint substitution with zero structural change to the
 Auditor Agent client code:
-  1. QLoRALocalProvider (M_tuned): Local OpenAI-compatible LoRA hot-swapping
-     inference server (vLLM --enable-lora or built-in src/serving/lora_server.py).
-  2. GroqBaselineProvider (M_base): Groq-hosted Llama-3.3-70B production baseline.
-  3. DeterministicMockProvider: Deterministic offline/CI provider simulating
+  1. QLoRALocalProvider (M_tuned, DEFAULT): Local OpenAI-compatible LoRA
+     hot-swapping inference server (vLLM --enable-lora or built-in
+     `src/serving/lora_server.py`) — replaces legacy Groq in production.
+  2. QLoRAPEFTProvider (M_tuned, in-process): Loads a trained PEFT LoRA
+     adapter directory (`artifacts/active_adapter`) directly in-process.
+  3. GroqBaselineProvider (M_base, evaluation baseline only): Groq-hosted
+     Llama-3.3-70B baseline retained for Section VIII paired McNemar evaluation.
+  4. DeterministicMockProvider: Deterministic offline/CI provider simulating
      both an un-adapted generic baseline and a domain-induced QLoRA model for
      unit tests and local dry-runs.
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
 
 import httpx
 
@@ -67,7 +73,8 @@ class QLoRALocalProvider(AuditorModelProvider):
         api_key: str = "local-dev-key",
         temperature: float = 0.0,
         max_tokens: int = 384,
-        timeout_seconds: float = 30.0,
+        timeout_seconds: float = 120.0,
+        http_transport: Optional[httpx.AsyncBaseTransport] = None,
     ) -> None:
         self._base_url = base_url.rstrip("/")
         self._model_name = model_name
@@ -76,6 +83,7 @@ class QLoRALocalProvider(AuditorModelProvider):
         self._temperature = temperature
         self._max_tokens = max_tokens
         self._timeout = timeout_seconds
+        self._http_transport = http_transport
 
     @property
     def model_id(self) -> str:
@@ -99,7 +107,10 @@ class QLoRALocalProvider(AuditorModelProvider):
         }
 
         t0 = time.perf_counter()
-        async with httpx.AsyncClient(timeout=self._timeout) as client:
+        client_kwargs: Dict[str, Any] = {"timeout": self._timeout}
+        if self._http_transport is not None:
+            client_kwargs["transport"] = self._http_transport
+        async with httpx.AsyncClient(**client_kwargs) as client:
             resp = await client.post(endpoint, json=payload, headers=headers)
             resp.raise_for_status()
             data = resp.json()
@@ -117,6 +128,167 @@ class QLoRALocalProvider(AuditorModelProvider):
             adapter_name=self._adapter_name,
             prompt_tokens=usage.get("prompt_tokens"),
             completion_tokens=usage.get("completion_tokens"),
+        )
+
+
+_PEFT_MODEL_CACHE: Dict[Tuple[str, str], Tuple[Any, Any]] = {}
+
+
+class QLoRAPEFTProvider(AuditorModelProvider):
+    """Loads a trained PEFT QLoRA adapter directly in-process (M_tuned).
+
+    Eliminates the need for an external Groq API or separate serving process
+    when running on a machine with the trained adapter directory (`artifacts/active_adapter`).
+    """
+
+    def __init__(
+        self,
+        adapter_path: str = "artifacts/active_adapter",
+        base_model_id: str = "meta-llama/Llama-3.1-8B-Instruct",
+        adapter_name: str = "chargeback-v1",
+        temperature: float = 0.0,
+        max_tokens: int = 384,
+    ) -> None:
+        self._adapter_path = Path(adapter_path)
+        self._base_model_id = base_model_id
+        self._adapter_name = adapter_name
+        self._temperature = temperature
+        self._max_tokens = max_tokens
+
+        # Automatically read base_model_id & adapter_name from adapter_manifest.json / adapter_config.json if present
+        manifest_path = self._adapter_path / "adapter_manifest.json"
+        if manifest_path.exists():
+            try:
+                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+                self._base_model_id = manifest.get("base_model_id", self._base_model_id)
+                self._adapter_name = manifest.get("adapter_name", self._adapter_name)
+            except Exception:
+                pass
+        cfg_path = self._adapter_path / "adapter_config.json"
+        if cfg_path.exists():
+            try:
+                cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+                if cfg.get("base_model_name_or_path") and self._base_model_id == "meta-llama/Llama-3.1-8B-Instruct":
+                    self._base_model_id = cfg["base_model_name_or_path"]
+            except Exception:
+                pass
+
+    @property
+    def model_id(self) -> str:
+        return f"qlora-peft://{self._base_model_id}/{self._adapter_name}"
+
+    def _load_model_and_tokenizer(self) -> Tuple[Any, Any]:
+        cfg_path = self._adapter_path / "adapter_config.json"
+        if not cfg_path.exists():
+            raise FileNotFoundError(
+                f"No trained QLoRA adapter found at '{self._adapter_path}' "
+                f"(missing adapter_config.json). Train a domain adapter on a 16-24GB GPU via "
+                "`uv run python -m scripts.train_qlora --execute-gpu` or "
+                "`notebooks/qlora_domain_induction_colab.ipynb` and place it at "
+                "`artifacts/active_adapter/` (or set QLORA_ADAPTER_PATH)."
+            )
+
+        cache_key = (self._base_model_id, str(self._adapter_path.resolve()))
+        if cache_key in _PEFT_MODEL_CACHE:
+            return _PEFT_MODEL_CACHE[cache_key]
+
+        try:
+            import torch
+            from peft import PeftModel
+            from transformers import AutoModelForCausalLM, AutoTokenizer
+        except ImportError as exc:
+            raise RuntimeError(
+                "PEFT/QLoRA dependencies are not installed. Install with: `uv sync --extra qlora`"
+            ) from exc
+
+        local_hf_hub = Path.cwd() / "artifacts" / "hf_cache" / "hub"
+        hf_cache_dir = str(local_hf_hub) if local_hf_hub.exists() else None
+        load_local_only = False
+        if hf_cache_dir is not None:
+            try:
+                tokenizer = AutoTokenizer.from_pretrained(
+                    self._base_model_id, use_fast=True, cache_dir=hf_cache_dir, local_files_only=True
+                )
+                load_local_only = True
+            except Exception:
+                tokenizer = AutoTokenizer.from_pretrained(
+                    self._base_model_id, use_fast=True, cache_dir=hf_cache_dir
+                )
+        else:
+            tokenizer = AutoTokenizer.from_pretrained(self._base_model_id, use_fast=True)
+        if tokenizer.pad_token is None:
+            tokenizer.pad_token = tokenizer.eos_token
+
+        if torch.cuda.is_available():
+            from transformers import BitsAndBytesConfig
+
+            bnb = BitsAndBytesConfig(
+                load_in_4bit=True,
+                bnb_4bit_quant_type="nf4",
+                bnb_4bit_use_double_quant=True,
+                bnb_4bit_compute_dtype=(
+                    torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+                ),
+            )
+            base_model = AutoModelForCausalLM.from_pretrained(
+                self._base_model_id,
+                quantization_config=bnb,
+                device_map="auto",
+                cache_dir=hf_cache_dir,
+                local_files_only=load_local_only,
+            )
+        else:
+            base_model = AutoModelForCausalLM.from_pretrained(
+                self._base_model_id,
+                torch_dtype=torch.float32,
+                low_cpu_mem_usage=True,
+                cache_dir=hf_cache_dir,
+                local_files_only=load_local_only,
+            )
+
+        peft_model = PeftModel.from_pretrained(
+            base_model, str(self._adapter_path), adapter_name=self._adapter_name
+        )
+        peft_model.set_adapter(self._adapter_name)
+        peft_model.eval()
+        _PEFT_MODEL_CACHE[cache_key] = (peft_model, tokenizer)
+        return peft_model, tokenizer
+
+    def _generate_sync(self, messages: List[Dict[str, str]]) -> Tuple[str, int, int]:
+        model, tokenizer = self._load_model_and_tokenizer()
+        import torch
+
+        prompt_text = tokenizer.apply_chat_template(
+            messages, tokenize=False, add_generation_prompt=True
+        )
+        inputs = tokenizer(prompt_text, return_tensors="pt").to(model.device)
+        gen_kwargs: Dict[str, Any] = {
+            "max_new_tokens": self._max_tokens,
+            "do_sample": (self._temperature > 0.0),
+            "pad_token_id": tokenizer.eos_token_id,
+        }
+        if self._temperature > 0.0:
+            gen_kwargs["temperature"] = self._temperature
+        with torch.no_grad():
+            out = model.generate(**inputs, **gen_kwargs)
+        gen_ids = out[0][inputs["input_ids"].shape[1] :]
+        content = tokenizer.decode(gen_ids, skip_special_tokens=True).strip()
+        return content, int(inputs["input_ids"].shape[1]), int(len(gen_ids))
+
+    async def generate(self, messages: List[Dict[str, str]]) -> ModelInvocationResult:
+        t0 = time.perf_counter()
+        content, prompt_tokens, completion_tokens = await asyncio.to_thread(
+            self._generate_sync, messages
+        )
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        return ModelInvocationResult(
+            raw_output=content,
+            model_id=self.model_id,
+            provider_name="qlora_peft",
+            latency_ms=round(elapsed_ms, 2),
+            adapter_name=self._adapter_name,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
         )
 
 
@@ -308,7 +480,10 @@ def create_auditor_provider(
     provider_name: Optional[str] = None,
     settings: Optional[Settings] = None,
 ) -> AuditorModelProvider:
-    """Factory that performs Section VI-E endpoint substitution."""
+    """Factory that performs Section VI-E endpoint substitution.
+
+    Defaults to `qlora_local` (M_tuned), replacing the legacy Groq baseline.
+    """
     cfg = settings or get_settings()
     selected = (provider_name or cfg.auditor_provider).strip().lower()
 
@@ -318,6 +493,12 @@ def create_auditor_provider(
             model_name=cfg.qlora_model_name,
             adapter_name=cfg.qlora_adapter_name,
             api_key=cfg.qlora_api_key,
+        )
+    if selected == "qlora_peft":
+        return QLoRAPEFTProvider(
+            adapter_path=cfg.qlora_adapter_path,
+            base_model_id=cfg.qlora_base_model_id,
+            adapter_name=cfg.qlora_adapter_name,
         )
     if selected == "groq":
         return GroqBaselineProvider(

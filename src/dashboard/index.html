@@ -238,6 +238,7 @@
       <div class="kpi">
         <div class="label">Active Auditor Model</div>
         <div class="val" style="font-size:16px;" id="kpi-provider">--</div>
+        <div class="sub" id="kpi-adapter-status">Checking QLoRA adapter...</div>
         <div class="sub" id="kpi-latency">Avg latency: 0 ms</div>
       </div>
     </section>
@@ -255,9 +256,10 @@
             <div>
               <label for="sim-provider">Auditor Model (Endpoint Substitution)</label>
               <select id="sim-provider">
-                <option value="mock">QLoRA Domain Model (M_tuned Demo)</option>
-                <option value="qlora_local">Local LoRA Server (http://127.0.0.1:8001/v1)</option>
-                <option value="groq">Groq Baseline Llama-3.3-70B (M_base)</option>
+                <option value="qlora_local">Local QLoRA Server — Trained M_tuned (Primary Default)</option>
+                <option value="qlora_peft">In-Process Trained QLoRA Adapter (artifacts/active_adapter)</option>
+                <option value="mock">Offline Deterministic QLoRA Demo (No GPU)</option>
+                <option value="groq">Legacy Groq Baseline Llama-3.3-70B (M_base Eval Only)</option>
               </select>
             </div>
           </div>
@@ -345,6 +347,25 @@
   <script>
     let selectedReviewId = null;
     let currentCases = [];
+    let providerInitialized = false;
+
+    async function loadModelStatus() {
+      try {
+        const st = await api('/api/model-status');
+        const el = document.getElementById('kpi-adapter-status');
+        if (st.lora_server_reachable && st.lora_server_health && st.lora_server_health.trained_adapter_loaded) {
+          el.textContent = `Trained PEFT active: ${st.lora_server_health.active_adapter}`;
+        } else if (st.trained_adapter_on_disk) {
+          el.textContent = `Trained adapter found on disk (${st.discovered_adapter.adapter_name})`;
+        } else if (st.lora_server_reachable) {
+          el.textContent = 'LoRA server up (mock fallback — train GPU adapter)';
+        } else {
+          el.textContent = 'No trained weights in artifacts/active_adapter yet';
+        }
+      } catch (e) {
+        // non-fatal status check
+      }
+    }
 
     function toast(msg) {
       const el = document.getElementById('toast');
@@ -375,6 +396,14 @@
       document.getElementById('kpi-tau').textContent = `Confidence τ = ${Number(m.policy.verification_confidence_tau).toFixed(2)}`;
       document.getElementById('kpi-provider').textContent = m.policy.auditor_provider;
       document.getElementById('kpi-latency').textContent = `Avg latency: ${m.avg_inference_latency_ms} ms`;
+
+      if (!providerInitialized) {
+        const provSel = document.getElementById('sim-provider');
+        if (provSel && Array.from(provSel.options).some(o => o.value === m.policy.auditor_provider)) {
+          provSel.value = m.policy.auditor_provider;
+        }
+        providerInitialized = true;
+      }
 
       document.getElementById('pol-threshold').value = m.policy.hitl_amount_threshold_usd;
       document.getElementById('pol-tau').value = m.policy.verification_confidence_tau;
@@ -554,12 +583,13 @@
       try {
         const hitl_amount_threshold_usd = parseFloat(document.getElementById('pol-threshold').value);
         const verification_confidence_tau = parseFloat(document.getElementById('pol-tau').value);
+        const auditor_provider = document.getElementById('sim-provider').value;
         await api('/api/policy', {
           method: 'PUT',
-          body: JSON.stringify({ hitl_amount_threshold_usd, verification_confidence_tau }),
+          body: JSON.stringify({ hitl_amount_threshold_usd, verification_confidence_tau, auditor_provider }),
         });
-        toast(`Updated regulatory threshold to $${hitl_amount_threshold_usd.toFixed(2)}, τ=${verification_confidence_tau.toFixed(2)}`);
-        await loadMetrics();
+        toast(`Updated policy: provider=${auditor_provider}, threshold=$${hitl_amount_threshold_usd.toFixed(2)}, τ=${verification_confidence_tau.toFixed(2)}`);
+        await Promise.all([loadMetrics(), loadModelStatus()]);
       } catch (e) {
         toast('Policy error: ' + e.message);
       }
@@ -593,7 +623,7 @@
     }
 
     async function refreshAll() {
-      await Promise.all([loadMetrics(), loadOrders(), loadQueue(), loadAuditLogs()]);
+      await Promise.all([loadMetrics(), loadModelStatus(), loadOrders(), loadQueue(), loadAuditLogs()]);
     }
 
     refreshAll();

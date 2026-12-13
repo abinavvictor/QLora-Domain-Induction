@@ -1,0 +1,395 @@
+"""Real Public Dataset Loader: CFPB Consumer Complaint Database (CC0 1.0 Public Domain).
+
+Data source & verified terms of use:
+  - Source: Consumer Financial Protection Bureau (CFPB) Consumer Complaint Database API v1
+    https://www.consumerfinance.gov/data-research/consumer-complaints/search/api/v1/
+  - License: CC0 1.0 Universal Public Domain Dedication / U.S. Federal Government work
+    (17 U.S.C. § 105). Open programmatic access without API keys; research and commercial
+    use permitted.
+  - Privacy & caveats: Narratives are pre-scrubbed of PII (`XXXX`) by the CFPB; do not
+    attempt consumer re-identification. Complaints represent consumer allegations and
+    company-reported outcomes, not adjudicated findings of wrongdoing.
+
+Label mapping (strictly derived from real CFPB `company_response`, NEVER leaked into inputs):
+  - `approve`  <- "Closed with monetary relief"      (financial refund / monetary remediation)
+  - `deny`     <- "Closed with explanation"          (company defended/explained without relief)
+  - `escalate` <- "Closed with non-monetary relief"  (non-monetary specialist / bureau / account remediation)
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+from collections import Counter
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+import httpx
+from sklearn.model_selection import train_test_split
+
+from src.data.quality import deduplicate_examples
+from src.schema import CanonicalVerdict
+
+CFPB_API_BASE = (
+    "https://www.consumerfinance.gov/data-research/consumer-complaints/search/api/v1/"
+)
+
+CFPB_HF_DATASET_ID = "Mouwiya/cfpb-consumer-complaints"
+
+CFPB_DATASET_PROVENANCE: Dict[str, str] = {
+    "dataset_name": "CFPB Consumer Complaint Database (Real Public Complaints)",
+    "upstream_source": "https://www.consumerfinance.gov/data-research/consumer-complaints/",
+    "hf_parquet_mirror": CFPB_HF_DATASET_ID,
+    "license": "CC0 1.0 Universal (Public Domain Dedication; U.S. Government Work 17 U.S.C. § 105)",
+    "pii_note": "Narratives pre-scrubbed by CFPB (XXXX tokens); no re-identification attempted.",
+    "caveat": (
+        "Complaints reflect consumer allegations and company-reported closure categories, "
+        "not adjudicated legal findings."
+    ),
+    "label_mapping": (
+        "approve='Closed with monetary relief', "
+        "deny='Closed with explanation', "
+        "escalate='Closed with non-monetary relief'"
+    ),
+}
+
+CFPB_RESPONSE_TO_VERDICT: Dict[str, CanonicalVerdict] = {
+    "Closed with monetary relief": "approve",
+    "Closed with explanation": "deny",
+    "Closed with non-monetary relief": "escalate",
+}
+
+CFPB_RULES_SNAPSHOT = """CFPB_DISPUTE_POLICY_v1:
+Predict the resolution outcome for a real consumer financial dispute from intake metadata and consumer narrative ONLY:
+1. approve (monetary relief): clear billing error, unauthorized charge, fee overcharge, failed refund, or concrete monetary loss warranting financial restitution.
+2. deny (closed with explanation): complaint is addressed by policy/contract explanation without financial refund or account correction (e.g., disclosed terms, valid charges, or insufficient claim of monetary error).
+3. escalate (non-monetary relief / specialist remediation): requires account/bureau/specialist intervention rather than direct cash refund (e.g., credit report correction, document update, account closure/reinstatement, or complex investigation).
+Respond strictly with:
+verdict: <approve|deny|escalate>
+confidence: <0.00-1.00>
+rationale: <one concise evidence-grounded sentence citing the narrative and issue>"""
+
+
+def _clean_narrative(text: str, max_chars: int = 420) -> str:
+    """Normalize whitespace and bound narrative length for deterministic tokenization."""
+    cleaned = re.sub(r"\s+", " ", (text or "").strip())
+    if len(cleaned) > max_chars:
+        cleaned = cleaned[:max_chars].rsplit(" ", 1)[0] + "..."
+    return cleaned
+
+
+def build_cfpb_system_prompt() -> str:
+    return (
+        "You are a Financial Dispute Resolution Auditor trained on real CFPB consumer complaints. "
+        "Classify each dispute strictly into approve (monetary relief), deny (explanation only), "
+        "or escalate (non-monetary specialist remediation) using ONLY the intake metadata and narrative. "
+        "Output exactly three lines: verdict, confidence (0.00-1.00), and rationale."
+    )
+
+
+def build_cfpb_user_prompt(
+    intake_meta: Dict[str, Any],
+    narrative: str,
+    rules_snapshot: str = CFPB_RULES_SNAPSHOT,
+) -> str:
+    """Leak-free prompt containing ONLY intake-time fields and scrubbed consumer narrative."""
+    safe_meta = {
+        "complaint_id": intake_meta.get("complaint_id"),
+        "product": intake_meta.get("product"),
+        "sub_product": intake_meta.get("sub_product"),
+        "issue": intake_meta.get("issue"),
+        "sub_issue": intake_meta.get("sub_issue"),
+        "company": intake_meta.get("company"),
+        "state": intake_meta.get("state"),
+        "submitted_via": intake_meta.get("submitted_via"),
+        "tags": intake_meta.get("tags"),
+    }
+    return (
+        f"POLICY:\n{rules_snapshot.strip()}\n\n"
+        f"INTAKE_METADATA: {json.dumps(safe_meta, sort_keys=True, ensure_ascii=False)}\n"
+        f"CONSUMER_NARRATIVE: {_clean_narrative(narrative)}\n\n"
+        "RESPONSE FORMAT:\n"
+        "verdict: <approve|deny|escalate>\n"
+        "confidence: <0.00-1.00>\n"
+        "rationale: <concise evidence-grounded sentence>"
+    )
+
+
+def build_cfpb_messages(
+    intake_meta: Dict[str, Any],
+    narrative: str,
+    few_shot_examples: Optional[List[Dict[str, Any]]] = None,
+) -> List[Dict[str, str]]:
+    """Build chat messages (zero-shot or few-shot) identical across train and eval."""
+    messages: List[Dict[str, str]] = [
+        {"role": "system", "content": build_cfpb_system_prompt()}
+    ]
+    if few_shot_examples:
+        for idx, ex in enumerate(few_shot_examples):
+            # Include full POLICY once on the first example, concise metadata+narrative on subsequent turns
+            ex_content = (
+                build_cfpb_user_prompt(ex["intake_meta"], ex["narrative"])
+                if idx == 0
+                else (
+                    f"INTAKE_METADATA: {json.dumps({k: ex['intake_meta'].get(k) for k in ('complaint_id','product','sub_product','issue','sub_issue','company','state','submitted_via','tags')}, sort_keys=True, ensure_ascii=False)}\n"
+                    f"CONSUMER_NARRATIVE: {_clean_narrative(ex['narrative'], max_chars=240)}\n"
+                    "Respond with verdict, confidence, and rationale."
+                )
+            )
+            messages.append({"role": "user", "content": ex_content})
+            messages.append({"role": "assistant", "content": ex["completion"]})
+        messages.append(
+            {
+                "role": "user",
+                "content": (
+                    f"INTAKE_METADATA: {json.dumps({k: intake_meta.get(k) for k in ('complaint_id','product','sub_product','issue','sub_issue','company','state','submitted_via','tags')}, sort_keys=True, ensure_ascii=False)}\n"
+                    f"CONSUMER_NARRATIVE: {_clean_narrative(narrative)}\n\n"
+                    "RESPONSE FORMAT:\n"
+                    "verdict: <approve|deny|escalate>\n"
+                    "confidence: <0.00-1.00>\n"
+                    "rationale: <concise evidence-grounded sentence>"
+                ),
+            }
+        )
+    else:
+        messages.append(
+            {
+                "role": "user",
+                "content": build_cfpb_user_prompt(intake_meta, narrative),
+            }
+        )
+    return messages
+
+
+def format_cfpb_target_completion(
+    verdict: CanonicalVerdict,
+    issue: str,
+    sub_issue: Optional[str],
+    product: str,
+) -> str:
+    """Structured supervised completion using intake issue metadata + real CFPB outcome."""
+    detail = f"{issue} ({sub_issue})" if sub_issue else issue
+    rationale_map = {
+        "approve": (
+            f"Real {product} dispute involving {detail} demonstrates direct financial/billing "
+            "impact warranting monetary relief."
+        ),
+        "deny": (
+            f"Real {product} dispute involving {detail} is resolved via account/policy explanation "
+            "without direct monetary refund."
+        ),
+        "escalate": (
+            f"Real {product} dispute involving {detail} requires specialist non-monetary "
+            "remediation and compliance review."
+        ),
+    }
+    return (
+        f"verdict: {verdict}\n"
+        f"confidence: 0.90\n"
+        f"rationale: {rationale_map[verdict]}"
+    )
+
+
+def fetch_cfpb_complaints(
+    *,
+    per_class_limit: int = 120,
+    products: Tuple[str, ...] = (
+        "Credit card",
+        "Credit card or prepaid card",
+        "Checking or savings account",
+        "Money transfer, virtual currency, or money service",
+    ),
+    hf_dataset_id: str = CFPB_HF_DATASET_ID,
+    max_rows_scanned: int = 250_000,
+) -> List[Dict[str, Any]]:
+    """Stream real resolved CFPB complaints with narratives from the public CC0 Parquet mirror."""
+    from datasets import load_dataset
+
+    product_set = {p.lower() for p in products}
+    counts: Dict[CanonicalVerdict, int] = {"approve": 0, "deny": 0, "escalate": 0}
+    records: List[Dict[str, Any]] = []
+    seen_ids: set[str] = set()
+
+    ds = load_dataset(hf_dataset_id, split="train", streaming=True)
+    scanned = 0
+    for src in ds:
+        scanned += 1
+        if scanned > max_rows_scanned:
+            break
+
+        prod = str(src.get("product") or "").strip()
+        if prod.lower() not in product_set:
+            continue
+
+        actual_resp = str(
+            src.get("company_response_to_consumer") or src.get("company_response") or ""
+        ).strip()
+        verdict = CFPB_RESPONSE_TO_VERDICT.get(actual_resp)
+        if verdict is None or counts[verdict] >= per_class_limit:
+            continue
+
+        narrative_raw = src.get("consumer_complaint_narrative") or src.get("consumer_narrative")
+        narrative = str(narrative_raw or "").strip()
+        if not narrative or narrative.lower() == "none" or len(narrative) < 80:
+            continue
+
+        cid = str(src.get("complaint_id") or "").strip()
+        if not cid or cid in seen_ids:
+            continue
+        seen_ids.add(cid)
+
+        sub_prod = str(src.get("sub_product") or "None").strip()
+        issue = str(src.get("issue") or "Unknown").strip()
+        sub_issue = str(src.get("sub_issue") or "None").strip()
+        intake_meta = {
+            "complaint_id": cid,
+            "date_received": str(src.get("date_received") or ""),
+            "product": prod,
+            "sub_product": sub_prod,
+            "issue": issue,
+            "sub_issue": sub_issue,
+            "company": str(src.get("company") or "Unknown").strip(),
+            "state": str(src.get("state") or "Unknown").strip(),
+            "submitted_via": str(src.get("submitted_via") or "Web").strip(),
+            "tags": str(src.get("tags") or "None").strip(),
+        }
+        completion = format_cfpb_target_completion(
+            verdict=verdict,
+            issue=issue,
+            sub_issue=None if sub_issue in ("", "None") else sub_issue,
+            product=prod,
+        )
+        user_prompt = build_cfpb_user_prompt(intake_meta, narrative)
+        records.append(
+            {
+                "example_id": f"cfpb-{cid}",
+                "complaint_id": cid,
+                "order_id": f"CFPB-{cid}",
+                "intake_meta": intake_meta,
+                "narrative": _clean_narrative(narrative),
+                "raw_company_response": actual_resp,
+                "resolved_verdict": verdict,
+                "prompt": user_prompt,
+                "completion": completion,
+                "messages": [
+                    {"role": "system", "content": build_cfpb_system_prompt()},
+                    {"role": "user", "content": user_prompt},
+                    {"role": "assistant", "content": completion},
+                ],
+            }
+        )
+        counts[verdict] += 1
+        if all(c >= per_class_limit for c in counts.values()):
+            break
+
+    return records
+
+
+def _sha256_records(rows: List[Dict[str, Any]]) -> str:
+    h = hashlib.sha256()
+    for row in sorted(rows, key=lambda r: r["example_id"]):
+        payload = f"{row['example_id']}|{row['complaint_id']}|{row['resolved_verdict']}|{row['prompt']}"
+        h.update(payload.encode("utf-8"))
+        h.update(b"\n")
+    return h.hexdigest()
+
+
+def _write_jsonl(path: Path, rows: List[Dict[str, Any]]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8") as fh:
+        for row in rows:
+            fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+
+
+def build_cfpb_splits(
+    *,
+    raw_records: List[Dict[str, Any]],
+    output_dir: Path,
+    train_frac: float = 0.65,
+    val_frac: float = 0.15,
+    eval_frac: float = 0.20,
+    dedup_threshold: float = 0.90,
+    random_seed: int = 42,
+) -> Dict[str, Any]:
+    """Deduplicate real CFPB records, build stratified splits, and SHA-256 hash-lock D_eval."""
+    if abs((train_frac + val_frac + eval_frac) - 1.0) > 1e-6:
+        raise ValueError("train_frac + val_frac + eval_frac must equal 1.0")
+
+    # Near-duplicate filtering on real narratives
+    class _Wrap:
+        def __init__(self, row: Dict[str, Any]) -> None:
+            self.row = row
+            self.prompt = row["narrative"]
+            self.canonical_context_signature = row["narrative"]
+            self.resolution_layer = "human_review"
+
+    wrapped = [_Wrap(r) for r in raw_records]
+    deduped_wrap, dedup_stats = deduplicate_examples(
+        wrapped,  # type: ignore[arg-type]
+        similarity_threshold=dedup_threshold,
+        max_per_cluster=1,
+        seed=random_seed,
+    )
+    clean_records = [w.row for w in deduped_wrap]
+
+    labels = [r["resolved_verdict"] for r in clean_records]
+    train_rows, temp_rows = train_test_split(
+        clean_records,
+        test_size=(val_frac + eval_frac),
+        stratify=labels,
+        random_state=random_seed,
+    )
+    temp_labels = [r["resolved_verdict"] for r in temp_rows]
+    rel_eval = eval_frac / (val_frac + eval_frac)
+    val_rows, eval_rows = train_test_split(
+        temp_rows,
+        test_size=rel_eval,
+        stratify=temp_labels,
+        random_state=random_seed,
+    )
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    raw_path = output_dir / "cfpb_raw_deduped.jsonl"
+    train_path = output_dir / "train.jsonl"
+    val_path = output_dir / "val.jsonl"
+    eval_path = output_dir / "eval.jsonl"
+    manifest_path = output_dir / "cfpb_split_manifest.json"
+
+    _write_jsonl(raw_path, clean_records)
+    _write_jsonl(train_path, train_rows)
+    _write_jsonl(val_path, val_rows)
+    _write_jsonl(eval_path, eval_rows)
+
+    manifest = {
+        "provenance": CFPB_DATASET_PROVENANCE,
+        "generated_at_utc": datetime.now(timezone.utc).isoformat(),
+        "random_seed": random_seed,
+        "deduplication": dedup_stats,
+        "split_sizes": {
+            "total_deduped": len(clean_records),
+            "D_train": len(train_rows),
+            "D_val": len(val_rows),
+            "D_eval": len(eval_rows),
+        },
+        "class_distribution": {
+            "D_train": dict(Counter(r["resolved_verdict"] for r in train_rows)),
+            "D_val": dict(Counter(r["resolved_verdict"] for r in val_rows)),
+            "D_eval": dict(Counter(r["resolved_verdict"] for r in eval_rows)),
+        },
+        "split_hashes": {
+            "D_train_sha256": _sha256_records(train_rows),
+            "D_val_sha256": _sha256_records(val_rows),
+            "D_eval_sha256": _sha256_records(eval_rows),
+        },
+        "file_paths": {
+            "raw_deduped": str(raw_path),
+            "train": str(train_path),
+            "val": str(val_path),
+            "eval": str(eval_path),
+        },
+    }
+    manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    manifest["manifest_path"] = str(manifest_path)
+    return manifest

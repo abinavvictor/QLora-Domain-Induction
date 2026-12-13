@@ -2,11 +2,23 @@
 
 from __future__ import annotations
 
+import json
+
+import httpx
+import pytest
 from fastapi.testclient import TestClient
 
 from src.api.dashboard_api import create_dashboard_app
+from src.config import Settings
+from src.data.synthetic_seeder import seed_demo_database
 from src.db.repository import DisputeRepository
-from src.serving.lora_server import create_lora_server_app
+from src.engine.graph import run_dispute_workflow
+from src.models.provider import (
+    QLoRALocalProvider,
+    QLoRAPEFTProvider,
+    create_auditor_provider,
+)
+from src.serving.lora_server import create_lora_server_app, discover_trained_adapter
 
 
 def test_human_reviewer_dashboard_full_lifecycle(tmp_path) -> None:
@@ -119,3 +131,87 @@ def test_lora_local_server_hot_swap_and_openai_completions() -> None:
     assert "verdict: deny" in content
     assert "confidence:" in content
     assert "rationale:" in content
+
+
+def test_qlora_replaces_groq_as_default_provider_and_auto_discovers_adapter(tmp_path) -> None:
+    cfg = Settings(_env_file=None)
+    assert cfg.auditor_provider == "qlora_local"
+
+    provider = create_auditor_provider(settings=cfg)
+    assert isinstance(provider, QLoRALocalProvider)
+    assert provider.model_id.startswith("qlora://")
+
+    # Discover trained adapter automatically from artifacts/active_adapter
+    art_dir = tmp_path / "artifacts"
+    active_dir = art_dir / "active_adapter"
+    active_dir.mkdir(parents=True)
+    (active_dir / "adapter_config.json").write_text(
+        json.dumps(
+            {
+                "base_model_name_or_path": "Qwen/Qwen2.5-7B-Instruct",
+                "r": 16,
+                "lora_alpha": 32,
+            }
+        ),
+        encoding="utf-8",
+    )
+    (active_dir / "adapter_manifest.json").write_text(
+        json.dumps(
+            {
+                "adapter_name": "chargeback-trial-001",
+                "base_model_id": "Qwen/Qwen2.5-7B-Instruct",
+                "val_loss": 0.142,
+                "run_id": "trial-001",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    discovered = discover_trained_adapter(artifacts_dir=art_dir)
+    assert discovered is not None
+    assert discovered["adapter_name"] == "chargeback-trial-001"
+    assert discovered["base_model_id"] == "Qwen/Qwen2.5-7B-Instruct"
+    assert discovered["val_loss"] == 0.142
+
+    # Dashboard /api/model-status reports QLoRA default and discovered adapter on disk
+    repo = DisputeRepository(database_url=f"sqlite:///{tmp_path / 'status.db'}")
+    app = create_dashboard_app(repository=repo, settings=cfg, artifacts_dir=art_dir)
+    client = TestClient(app)
+    status = client.get("/api/model-status").json()
+    assert status["active_provider"] == "qlora_local"
+    assert status["groq_replaced_as_default"] is True
+    assert status["trained_adapter_on_disk"] is True
+    assert status["discovered_adapter"]["adapter_name"] == "chargeback-trial-001"
+
+
+@pytest.mark.asyncio
+async def test_qlora_peft_provider_reports_missing_weights_cleanly(tmp_path) -> None:
+    provider = QLoRAPEFTProvider(adapter_path=str(tmp_path / "missing_adapter"))
+    with pytest.raises(FileNotFoundError, match="No trained QLoRA adapter found"):
+        await provider.generate([{"role": "user", "content": "test"}])
+
+
+@pytest.mark.asyncio
+async def test_end_to_end_fsm_runs_against_local_qlora_server_without_groq(tmp_path) -> None:
+    repo = DisputeRepository(database_url=f"sqlite:///{tmp_path / 'e2e_qlora.db'}")
+    seed_demo_database(repo, num_history_records=5)
+
+    lora_app = create_lora_server_app(backend="mock", artifacts_dir=tmp_path / "empty_artifacts")
+    transport = httpx.ASGITransport(app=lora_app)
+    provider = QLoRALocalProvider(
+        base_url="http://local-qlora/v1",
+        model_name="sentinel-auditor-qlora-8b",
+        adapter_name="chargeback-v1",
+        http_transport=transport,
+    )
+
+    state = await run_dispute_workflow(
+        order_id="ORD-1001",
+        repository=repo,
+        auditor_provider=provider,
+        hitl_amount_threshold_usd=500.0,
+    )
+    assert state["model_id"] == "qlora://sentinel-auditor-qlora-8b/chargeback-v1"
+    assert state["canonical_verdict"] == "deny"
+    assert state["resolution_status"] == "rejected"
+    assert state["awaiting_human_review"] is False

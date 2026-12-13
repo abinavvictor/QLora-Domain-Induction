@@ -15,6 +15,7 @@ Implements Algorithm 1 from the paper:
 from __future__ import annotations
 
 import json
+import shutil
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -35,6 +36,8 @@ def run_algorithm_1_domain_induction(
     max_grid_trials: int = 6,
     max_session_minutes: float = 180.0,
     dry_run: bool = True,
+    allow_cpu_lora: bool = False,
+    max_steps: int = -1,
     org_name: str = "Sentinel Financial",
 ) -> Dict[str, Any]:
     """Execute Algorithm 1 with compute-session bounding (Section VI-D & Appendix C)."""
@@ -71,6 +74,8 @@ def run_algorithm_1_domain_induction(
             base_model_preset=base_model_preset,
             class_weights=split_artifacts.class_weights,
             dry_run=dry_run,
+            allow_cpu_lora=allow_cpu_lora,
+            max_steps=max_steps,
             run_id=run_id,
         )
         results.append(res)
@@ -80,6 +85,32 @@ def run_algorithm_1_domain_induction(
     best_run: Optional[TrainingRunResult] = (
         min(completed, key=lambda r: float(r.val_loss)) if completed else None  # type: ignore[arg-type]
     )
+
+    # Auto-promote winning trained adapter to canonical `artifacts/active_adapter`
+    # so `lora_server.py` and `QLoRAPEFTProvider` immediately serve M_tuned instead of Groq.
+    active_adapter_dir: Optional[str] = None
+    if best_run is not None:
+        src_adapter = Path(best_run.adapter_output_dir)
+        if src_adapter.exists() and (src_adapter / "adapter_config.json").exists():
+            dst_adapter = artifacts_dir / "active_adapter"
+            if dst_adapter.exists():
+                shutil.rmtree(dst_adapter)
+            shutil.copytree(src_adapter, dst_adapter)
+            manifest = {
+                "adapter_name": f"chargeback-{best_run.run_id}",
+                "run_id": best_run.run_id,
+                "base_model_id": best_run.base_model_id,
+                "base_model_preset": base_model_preset,
+                "val_loss": best_run.val_loss,
+                "train_loss": best_run.train_loss,
+                "hyperparams": best_run.hyperparams,
+                "source_adapter_dir": str(src_adapter),
+                "promoted_at_utc": datetime.now(timezone.utc).isoformat(),
+            }
+            (dst_adapter / "adapter_manifest.json").write_text(
+                json.dumps(manifest, indent=2), encoding="utf-8"
+            )
+            active_adapter_dir = str(dst_adapter)
 
     summary = {
         "algorithm": "Algorithm 1 — QLoRA Domain Induction",
@@ -92,11 +123,12 @@ def run_algorithm_1_domain_induction(
         "class_weights": split_artifacts.class_weights,
         "trials_evaluated": len(results),
         "best_run": best_run.to_dict() if best_run else None,
+        "active_adapter_dir": active_adapter_dir,
         "all_trials": [r.to_dict() for r in results],
         "status_notice": (
             "Dry-run pipeline verified on CPU without fabricating empirical metrics (Section IX)."
             if dry_run
-            else "GPU grid search completed; best adapter selected by minimum validation loss."
+            else "GPU grid search completed; best adapter selected and promoted to active_adapter."
         ),
     }
 

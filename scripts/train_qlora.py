@@ -21,14 +21,25 @@ def main() -> None:
         "--base-model",
         type=str,
         default="llama31_8b",
-        choices=["llama31_8b", "qwen25_7b", "mistral_7b", "llama33_70b_ablation_b"],
+        choices=["llama31_8b", "qwen25_7b", "mistral_7b", "llama33_70b_ablation_b", "qwen25_05b"],
     )
     parser.add_argument("--max-trials", type=int, default=6)
     parser.add_argument("--max-session-minutes", type=float, default=180.0)
     parser.add_argument(
+        "--max-steps",
+        type=int,
+        default=-1,
+        help="Optional optimizer step cap per trial (-1 = full epochs per Table II).",
+    )
+    parser.add_argument(
         "--execute-gpu",
         action="store_true",
         help="Execute real CUDA 4-bit NF4 QLoRA training (requires `uv sync --extra qlora` + GPU).",
+    )
+    parser.add_argument(
+        "--execute-cpu",
+        action="store_true",
+        help="Execute real PEFT LoRA training on CPU (recommended with --base-model qwen25_05b).",
     )
     parser.add_argument("--seed-demo-if-empty", action="store_true")
     args = parser.parse_args()
@@ -43,7 +54,9 @@ def main() -> None:
         base_model_preset=args.base_model,
         max_grid_trials=args.max_trials,
         max_session_minutes=args.max_session_minutes,
-        dry_run=not args.execute_gpu,
+        dry_run=not (args.execute_gpu or args.execute_cpu),
+        allow_cpu_lora=args.execute_cpu,
+        max_steps=args.max_steps,
     )
     print(json.dumps(summary, indent=2))
 

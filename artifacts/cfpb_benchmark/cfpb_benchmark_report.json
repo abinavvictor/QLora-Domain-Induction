@@ -1,0 +1,796 @@
+{
+  "benchmark": "Real CFPB Consumer Complaints Multi-Seed Evaluation (Zero Synthetic Data)",
+  "executed_at_utc": "2026-12-12T22:35:39.303227+00:00",
+  "dataset_provenance": {
+    "dataset_name": "CFPB Consumer Complaint Database (Real Public Complaints)",
+    "upstream_source": "https://www.consumerfinance.gov/data-research/consumer-complaints/",
+    "hf_parquet_mirror": "Mouwiya/cfpb-consumer-complaints",
+    "license": "CC0 1.0 Universal (Public Domain Dedication; U.S. Government Work 17 U.S.C. \u00a7 105)",
+    "pii_note": "Narratives pre-scrubbed by CFPB (XXXX tokens); no re-identification attempted.",
+    "caveat": "Complaints reflect consumer allegations and company-reported closure categories, not adjudicated legal findings.",
+    "label_mapping": "approve='Closed with monetary relief', deny='Closed with explanation', escalate='Closed with non-monetary relief'"
+  },
+  "split_manifest": {
+    "provenance": {
+      "dataset_name": "CFPB Consumer Complaint Database (Real Public Complaints)",
+      "upstream_source": "https://www.consumerfinance.gov/data-research/consumer-complaints/",
+      "hf_parquet_mirror": "Mouwiya/cfpb-consumer-complaints",
+      "license": "CC0 1.0 Universal (Public Domain Dedication; U.S. Government Work 17 U.S.C. \u00a7 105)",
+      "pii_note": "Narratives pre-scrubbed by CFPB (XXXX tokens); no re-identification attempted.",
+      "caveat": "Complaints reflect consumer allegations and company-reported closure categories, not adjudicated legal findings.",
+      "label_mapping": "approve='Closed with monetary relief', deny='Closed with explanation', escalate='Closed with non-monetary relief'"
+    },
+    "generated_at_utc": "2026-12-12T19:37:13.453818+00:00",
+    "random_seed": 42,
+    "deduplication": {
+      "input_count": 450,
+      "output_count": 450,
+      "removed_count": 0,
+      "similarity_threshold": 0.9,
+      "max_per_cluster": 1,
+      "clusters_formed": 450
+    },
+    "split_sizes": {
+      "total_deduped": 450,
+      "D_train": 292,
+      "D_val": 67,
+      "D_eval": 91
+    },
+    "class_distribution": {
+      "D_train": {
+        "deny": 97,
+        "escalate": 97,
+        "approve": 98
+      },
+      "D_val": {
+        "approve": 22,
+        "escalate": 23,
+        "deny": 22
+      },
+      "D_eval": {
+        "approve": 30,
+        "deny": 31,
+        "escalate": 30
+      }
+    },
+    "split_hashes": {
+      "D_train_sha256": "98463f3e146bc4ea994b9adeb6eb5f3cebdd7c0c7ac3f0e91a60de5df54ddbaf",
+      "D_val_sha256": "133a7f439c0cea7c4a7b12ab51384f87d6f4e0eca2c03f0bd4fb26d106dae4cb",
+      "D_eval_sha256": "d59f61cae0872376bebe46f92b2b9f9a31af57e6fd4f86bb9f0b06995161a49c"
+    },
+    "file_paths": {
+      "raw_deduped": "artifacts\\cfpb_splits\\cfpb_raw_deduped.jsonl",
+      "train": "artifacts\\cfpb_splits\\train.jsonl",
+      "val": "artifacts\\cfpb_splits\\val.jsonl",
+      "eval": "artifacts\\cfpb_splits\\eval.jsonl"
+    }
+  },
+  "eval_split_integrity": {
+    "verified": true,
+    "sha256": "d59f61cae0872376bebe46f92b2b9f9a31af57e6fd4f86bb9f0b06995161a49c",
+    "n_eval_full": 91
+  },
+  "n_eval_evaluated": 45,
+  "model_config": {
+    "base_model_preset": "qwen25_05b",
+    "hf_model_id": "Qwen/Qwen2.5-0.5B-Instruct",
+    "cuda_used": false,
+    "lora_r": 8,
+    "lora_alpha": 16,
+    "learning_rate": 0.0003,
+    "max_steps": 24,
+    "num_epochs": 3,
+    "confidence_tau": 0.8,
+    "seeds": [
+      42,
+      1337,
+      2026
+    ]
+  },
+  "baselines": {
+    "rules_baseline": {
+      "n_eval": 45,
+      "accuracy": 0.4444,
+      "macro_f1": 0.3952,
+      "per_class_f1": {
+        "approve": 0.5926,
+        "deny": 0.4681,
+        "escalate": 0.125
+      },
+      "strict_format_validity_rate": 1.0,
+      "boundary_escalation_rate_rho": 0.7333,
+      "auto_resolved_count": 12,
+      "selective_accuracy_on_auto_resolved": 0.6667,
+      "predicted_distribution": {
+        "approve": 12,
+        "deny": 32,
+        "escalate": 1
+      },
+      "median_latency_ms": 0.1,
+      "p95_latency_ms": 0.1
+    },
+    "base_untuned_zeroshot": {
+      "n_eval": 45,
+      "accuracy": 0.3556,
+      "macro_f1": 0.2815,
+      "per_class_f1": {
+        "approve": 0.4,
+        "deny": 0.4444,
+        "escalate": 0.0
+      },
+      "strict_format_validity_rate": 1.0,
+      "boundary_escalation_rate_rho": 0.2222,
+      "auto_resolved_count": 35,
+      "selective_accuracy_on_auto_resolved": 0.3714,
+      "predicted_distribution": {
+        "deny": 30,
+        "approve": 15
+      },
+      "median_latency_ms": 9026.1,
+      "p95_latency_ms": 11660.7,
+      "sample_outputs": [
+        {
+          "complaint_id": "17973088",
+          "gold": "approve",
+          "predicted": "deny",
+          "strict_valid": true,
+          "raw_output": "verdict: deny\nconfidence: 0.50\nrationale: The consumer's narrative does not provide enough information to determine if there was an actual problem with the purchase"
+        },
+        {
+          "complaint_id": "21933531",
+          "gold": "approve",
+          "predicted": "deny",
+          "strict_valid": true,
+          "raw_output": "verdict: deny\nconfidence: 0.80\nrationale: The consumer reported multiple fraudulent charges but did not provide sufficient information to substantiate any specific claims against the"
+        },
+        {
+          "complaint_id": "21057964",
+          "gold": "approve",
+          "predicted": "deny",
+          "strict_valid": true,
+          "raw_output": "verdict: deny\nconfidence: 0.80\nrationale: The consumer's complaint is addressed by policy/contract explanation, which does not warrant financial restitution or account"
+        }
+      ]
+    },
+    "base_prompted_fewshot": {
+      "n_eval": 45,
+      "accuracy": 0.3333,
+      "macro_f1": 0.1667,
+      "per_class_f1": {
+        "approve": 0.0,
+        "deny": 0.5,
+        "escalate": 0.0
+      },
+      "strict_format_validity_rate": 1.0,
+      "boundary_escalation_rate_rho": 0.0,
+      "auto_resolved_count": 45,
+      "selective_accuracy_on_auto_resolved": 0.3333,
+      "predicted_distribution": {
+        "deny": 45
+      },
+      "median_latency_ms": 16755.9,
+      "p95_latency_ms": 19126.7,
+      "sample_outputs": [
+        {
+          "complaint_id": "17973088",
+          "gold": "approve",
+          "predicted": "deny",
+          "strict_valid": true,
+          "raw_output": "verdict: deny\nconfidence: 0.90\nrationale: Real Credit card dispute involving Problem with a purchase shown on your statement (Online applied Imprint credit card"
+        },
+        {
+          "complaint_id": "21933531",
+          "gold": "approve",
+          "predicted": "deny",
+          "strict_valid": true,
+          "raw_output": "verdict: deny\nconfidence: 0.90\nrationale: Real Fraudulent Charges in Checking or Savings Account dispute involves Problem with a lender or other company charging your"
+        },
+        {
+          "complaint_id": "21057964",
+          "gold": "approve",
+          "predicted": "deny",
+          "strict_valid": true,
+          "raw_output": "verdict: deny\nconfidence: 0.90\nrationale: Real Money transfer dispute involving Money was not available when promised (Balance transfer funds were not received as expected"
+        }
+      ]
+    }
+  },
+  "tuned_lora_multiseed_summary": {
+    "n_seeds": 3,
+    "seeds": [
+      42,
+      1337,
+      2026
+    ],
+    "train_loss": {
+      "n_seeds": 3,
+      "mean": 0.8359,
+      "std": 0.0401,
+      "sem": 0.0232,
+      "ci95_half_width": 0.0997,
+      "min": 0.7896,
+      "max": 0.8613,
+      "values": [
+        0.8567,
+        0.7896,
+        0.8613
+      ]
+    },
+    "val_loss": {
+      "n_seeds": 3,
+      "mean": 0.3363,
+      "std": 0.0095,
+      "sem": 0.0055,
+      "ci95_half_width": 0.0236,
+      "min": 0.326,
+      "max": 0.3447,
+      "values": [
+        0.3382,
+        0.326,
+        0.3447
+      ]
+    },
+    "accuracy": {
+      "n_seeds": 3,
+      "mean": 0.3481,
+      "std": 0.0257,
+      "sem": 0.0148,
+      "ci95_half_width": 0.0638,
+      "min": 0.3333,
+      "max": 0.3778,
+      "values": [
+        0.3333,
+        0.3333,
+        0.3778
+      ]
+    },
+    "macro_f1": {
+      "n_seeds": 3,
+      "mean": 0.2078,
+      "std": 0.0712,
+      "sem": 0.0411,
+      "ci95_half_width": 0.177,
+      "min": 0.1667,
+      "max": 0.2901,
+      "values": [
+        0.1667,
+        0.1667,
+        0.2901
+      ]
+    },
+    "strict_format_validity_rate": {
+      "n_seeds": 3,
+      "mean": 1.0,
+      "std": 0.0,
+      "sem": 0.0,
+      "ci95_half_width": 0.0,
+      "min": 1.0,
+      "max": 1.0,
+      "values": [
+        1.0,
+        1.0,
+        1.0
+      ]
+    },
+    "boundary_escalation_rate_rho": {
+      "n_seeds": 3,
+      "mean": 0.2444,
+      "std": 0.4234,
+      "sem": 0.2444,
+      "ci95_half_width": 1.0517,
+      "min": 0.0,
+      "max": 0.7333,
+      "values": [
+        0.0,
+        0.0,
+        0.7333
+      ]
+    },
+    "median_latency_ms": {
+      "n_seeds": 3,
+      "mean": 12541.3667,
+      "std": 1599.7432,
+      "sem": 923.6122,
+      "ci95_half_width": 3973.9824,
+      "min": 10694.3,
+      "max": 13485.8,
+      "values": [
+        10694.3,
+        13444.0,
+        13485.8
+      ]
+    }
+  },
+  "tuned_lora_per_seed_runs": [
+    {
+      "seed": 42,
+      "train_loss": 0.856742,
+      "val_loss": 0.338153,
+      "train_duration_seconds": 1510.64,
+      "adapter_dir": "artifacts\\cfpb_benchmark\\seed_42\\adapter",
+      "eval_metrics": {
+        "n_eval": 45,
+        "accuracy": 0.3333,
+        "macro_f1": 0.1667,
+        "per_class_f1": {
+          "approve": 0.0,
+          "deny": 0.5,
+          "escalate": 0.0
+        },
+        "strict_format_validity_rate": 1.0,
+        "boundary_escalation_rate_rho": 0.0,
+        "auto_resolved_count": 45,
+        "selective_accuracy_on_auto_resolved": 0.3333,
+        "predicted_distribution": {
+          "deny": 45
+        },
+        "median_latency_ms": 10694.3,
+        "p95_latency_ms": 11326.6,
+        "sample_outputs": [
+          {
+            "complaint_id": "17973088",
+            "gold": "approve",
+            "predicted": "deny",
+            "strict_valid": true,
+            "raw_output": "verdict: deny\nconfidence: 0.90\nrationale: Real Credit card dispute involving Problem with a purchase shown on your statement (Card was charged for something you"
+          },
+          {
+            "complaint_id": "21933531",
+            "gold": "approve",
+            "predicted": "deny",
+            "strict_valid": true,
+            "raw_output": "verdict: deny\nconfidence: 0.90\nrationale: Real Checking or savings account dispute involving Problem with a lender or other company charging your account is resolved via"
+          },
+          {
+            "complaint_id": "21057964",
+            "gold": "approve",
+            "predicted": "deny",
+            "strict_valid": true,
+            "raw_output": "verdict: deny\nconfidence: 0.90\nrationale: Real Money transfer, virtual currency, or money service dispute involving Money was not available when promised is resolved"
+          }
+        ]
+      },
+      "paired_mcnemar": {
+        "correctness_vs_base_untuned": {
+          "n_pairs": 45,
+          "baseline_accuracy": 0.3556,
+          "treatment_accuracy": 0.3333,
+          "delta_accuracy": -0.0222,
+          "treatment_fixed_baseline_errors": 5,
+          "treatment_broke_baseline_correct": 6,
+          "p_value_two_sided_exact": 1.0,
+          "p_value_one_sided_improvement": 0.725586,
+          "chi2_continuity_corrected": 0.0,
+          "odds_ratio": 0.8333,
+          "cohens_g": -0.0455,
+          "statistically_significant_alpha_0_05": false
+        },
+        "correctness_vs_base_fewshot": {
+          "n_pairs": 45,
+          "baseline_accuracy": 0.3333,
+          "treatment_accuracy": 0.3333,
+          "delta_accuracy": 0.0,
+          "treatment_fixed_baseline_errors": 0,
+          "treatment_broke_baseline_correct": 0,
+          "p_value_two_sided_exact": 1.0,
+          "p_value_one_sided_improvement": 1.0,
+          "chi2_continuity_corrected": 0.0,
+          "odds_ratio": 1.0,
+          "cohens_g": 0.0,
+          "statistically_significant_alpha_0_05": false
+        },
+        "correctness_vs_rules_baseline": {
+          "n_pairs": 45,
+          "baseline_accuracy": 0.4444,
+          "treatment_accuracy": 0.3333,
+          "delta_accuracy": -0.1111,
+          "treatment_fixed_baseline_errors": 4,
+          "treatment_broke_baseline_correct": 9,
+          "p_value_two_sided_exact": 0.266846,
+          "p_value_one_sided_improvement": 0.953857,
+          "chi2_continuity_corrected": 1.2308,
+          "odds_ratio": 0.4444,
+          "cohens_g": -0.1923,
+          "statistically_significant_alpha_0_05": false
+        },
+        "escalation_rho_vs_base_untuned": {
+          "n_pairs": 45,
+          "rho_baseline": 0.2222,
+          "rho_treatment": 0.0,
+          "delta_rho": 0.2222,
+          "relative_reduction_pct": 100.0,
+          "both_escalate": 0,
+          "baseline_only_escalate": 10,
+          "treatment_only_escalate": 0,
+          "both_automated": 35,
+          "chi2_continuity_corrected": 8.1,
+          "p_value_two_sided_exact": 0.001953,
+          "p_value_one_sided_reduction": 0.000977,
+          "odds_ratio": 9999.0,
+          "cohens_g": 0.5,
+          "alpha": 0.05,
+          "statistically_significant": true
+        },
+        "escalation_rho_vs_base_fewshot": {
+          "n_pairs": 45,
+          "rho_baseline": 0.0,
+          "rho_treatment": 0.0,
+          "delta_rho": 0.0,
+          "relative_reduction_pct": 0.0,
+          "both_escalate": 0,
+          "baseline_only_escalate": 0,
+          "treatment_only_escalate": 0,
+          "both_automated": 45,
+          "chi2_continuity_corrected": 0.0,
+          "p_value_two_sided_exact": 1.0,
+          "p_value_one_sided_reduction": 1.0,
+          "odds_ratio": 1.0,
+          "cohens_g": 0.0,
+          "alpha": 0.05,
+          "statistically_significant": false
+        }
+      }
+    },
+    {
+      "seed": 1337,
+      "train_loss": 0.789572,
+      "val_loss": 0.326025,
+      "train_duration_seconds": 2095.49,
+      "adapter_dir": "artifacts\\cfpb_benchmark\\seed_1337\\adapter",
+      "eval_metrics": {
+        "n_eval": 45,
+        "accuracy": 0.3333,
+        "macro_f1": 0.1667,
+        "per_class_f1": {
+          "approve": 0.0,
+          "deny": 0.5,
+          "escalate": 0.0
+        },
+        "strict_format_validity_rate": 1.0,
+        "boundary_escalation_rate_rho": 0.0,
+        "auto_resolved_count": 45,
+        "selective_accuracy_on_auto_resolved": 0.3333,
+        "predicted_distribution": {
+          "deny": 45
+        },
+        "median_latency_ms": 13444.0,
+        "p95_latency_ms": 13637.7,
+        "sample_outputs": [
+          {
+            "complaint_id": "17973088",
+            "gold": "approve",
+            "predicted": "deny",
+            "strict_valid": true,
+            "raw_output": "verdict: deny\nconfidence: 0.90\nrationale: Real Credit card dispute involving Problem with a purchase shown on your statement (Card was charged for something you"
+          },
+          {
+            "complaint_id": "21933531",
+            "gold": "approve",
+            "predicted": "deny",
+            "strict_valid": true,
+            "raw_output": "verdict: deny\nconfidence: 0.90\nrationale: Real Checking or savings account dispute involving Problem with a lender or other company charging your account is resolved via"
+          },
+          {
+            "complaint_id": "21057964",
+            "gold": "approve",
+            "predicted": "deny",
+            "strict_valid": true,
+            "raw_output": "verdict: deny\nconfidence: 0.90\nrationale: Real Money transfer, virtual currency, or money service dispute involving Money was not available when promised is resolved"
+          }
+        ]
+      },
+      "paired_mcnemar": {
+        "correctness_vs_base_untuned": {
+          "n_pairs": 45,
+          "baseline_accuracy": 0.3556,
+          "treatment_accuracy": 0.3333,
+          "delta_accuracy": -0.0222,
+          "treatment_fixed_baseline_errors": 5,
+          "treatment_broke_baseline_correct": 6,
+          "p_value_two_sided_exact": 1.0,
+          "p_value_one_sided_improvement": 0.725586,
+          "chi2_continuity_corrected": 0.0,
+          "odds_ratio": 0.8333,
+          "cohens_g": -0.0455,
+          "statistically_significant_alpha_0_05": false
+        },
+        "correctness_vs_base_fewshot": {
+          "n_pairs": 45,
+          "baseline_accuracy": 0.3333,
+          "treatment_accuracy": 0.3333,
+          "delta_accuracy": 0.0,
+          "treatment_fixed_baseline_errors": 0,
+          "treatment_broke_baseline_correct": 0,
+          "p_value_two_sided_exact": 1.0,
+          "p_value_one_sided_improvement": 1.0,
+          "chi2_continuity_corrected": 0.0,
+          "odds_ratio": 1.0,
+          "cohens_g": 0.0,
+          "statistically_significant_alpha_0_05": false
+        },
+        "correctness_vs_rules_baseline": {
+          "n_pairs": 45,
+          "baseline_accuracy": 0.4444,
+          "treatment_accuracy": 0.3333,
+          "delta_accuracy": -0.1111,
+          "treatment_fixed_baseline_errors": 4,
+          "treatment_broke_baseline_correct": 9,
+          "p_value_two_sided_exact": 0.266846,
+          "p_value_one_sided_improvement": 0.953857,
+          "chi2_continuity_corrected": 1.2308,
+          "odds_ratio": 0.4444,
+          "cohens_g": -0.1923,
+          "statistically_significant_alpha_0_05": false
+        },
+        "escalation_rho_vs_base_untuned": {
+          "n_pairs": 45,
+          "rho_baseline": 0.2222,
+          "rho_treatment": 0.0,
+          "delta_rho": 0.2222,
+          "relative_reduction_pct": 100.0,
+          "both_escalate": 0,
+          "baseline_only_escalate": 10,
+          "treatment_only_escalate": 0,
+          "both_automated": 35,
+          "chi2_continuity_corrected": 8.1,
+          "p_value_two_sided_exact": 0.001953,
+          "p_value_one_sided_reduction": 0.000977,
+          "odds_ratio": 9999.0,
+          "cohens_g": 0.5,
+          "alpha": 0.05,
+          "statistically_significant": true
+        },
+        "escalation_rho_vs_base_fewshot": {
+          "n_pairs": 45,
+          "rho_baseline": 0.0,
+          "rho_treatment": 0.0,
+          "delta_rho": 0.0,
+          "relative_reduction_pct": 0.0,
+          "both_escalate": 0,
+          "baseline_only_escalate": 0,
+          "treatment_only_escalate": 0,
+          "both_automated": 45,
+          "chi2_continuity_corrected": 0.0,
+          "p_value_two_sided_exact": 1.0,
+          "p_value_one_sided_reduction": 1.0,
+          "odds_ratio": 1.0,
+          "cohens_g": 0.0,
+          "alpha": 0.05,
+          "statistically_significant": false
+        }
+      }
+    },
+    {
+      "seed": 2026,
+      "train_loss": 0.861258,
+      "val_loss": 0.344733,
+      "train_duration_seconds": 2118.49,
+      "adapter_dir": "artifacts\\cfpb_benchmark\\seed_2026\\adapter",
+      "eval_metrics": {
+        "n_eval": 45,
+        "accuracy": 0.3778,
+        "macro_f1": 0.2901,
+        "per_class_f1": {
+          "approve": 0.0,
+          "deny": 0.3704,
+          "escalate": 0.5
+        },
+        "strict_format_validity_rate": 1.0,
+        "boundary_escalation_rate_rho": 0.7333,
+        "auto_resolved_count": 12,
+        "selective_accuracy_on_auto_resolved": 0.4167,
+        "predicted_distribution": {
+          "escalate": 33,
+          "deny": 12
+        },
+        "median_latency_ms": 13485.8,
+        "p95_latency_ms": 13924.2,
+        "sample_outputs": [
+          {
+            "complaint_id": "17973088",
+            "gold": "approve",
+            "predicted": "escalate",
+            "strict_valid": true,
+            "raw_output": "verdict: escalate\nconfidence: 0.90\nrationale: Real Credit card dispute involving Problem with a purchase shown on your statement (Card was charged for something you"
+          },
+          {
+            "complaint_id": "21933531",
+            "gold": "approve",
+            "predicted": "escalate",
+            "strict_valid": true,
+            "raw_output": "verdict: escalate\nconfidence: 0.90\nrationale: Real Checking or savings account dispute involving Problem with a lender or other company charging your account requires non-mon"
+          },
+          {
+            "complaint_id": "21057964",
+            "gold": "approve",
+            "predicted": "escalate",
+            "strict_valid": true,
+            "raw_output": "verdict: escalate\nconfidence: 0.90\nrationale: Real Money transfer, virtual currency, or money service dispute involving Money was not available when promised warrants non"
+          }
+        ]
+      },
+      "paired_mcnemar": {
+        "correctness_vs_base_untuned": {
+          "n_pairs": 45,
+          "baseline_accuracy": 0.3556,
+          "treatment_accuracy": 0.3778,
+          "delta_accuracy": 0.0222,
+          "treatment_fixed_baseline_errors": 13,
+          "treatment_broke_baseline_correct": 12,
+          "p_value_two_sided_exact": 1.0,
+          "p_value_one_sided_improvement": 0.5,
+          "chi2_continuity_corrected": 0.0,
+          "odds_ratio": 1.0833,
+          "cohens_g": 0.02,
+          "statistically_significant_alpha_0_05": false
+        },
+        "correctness_vs_base_fewshot": {
+          "n_pairs": 45,
+          "baseline_accuracy": 0.3333,
+          "treatment_accuracy": 0.3778,
+          "delta_accuracy": 0.0444,
+          "treatment_fixed_baseline_errors": 12,
+          "treatment_broke_baseline_correct": 10,
+          "p_value_two_sided_exact": 0.831812,
+          "p_value_one_sided_improvement": 0.415906,
+          "chi2_continuity_corrected": 0.0455,
+          "odds_ratio": 1.2,
+          "cohens_g": 0.0455,
+          "statistically_significant_alpha_0_05": false
+        },
+        "correctness_vs_rules_baseline": {
+          "n_pairs": 45,
+          "baseline_accuracy": 0.4444,
+          "treatment_accuracy": 0.3778,
+          "delta_accuracy": -0.0667,
+          "treatment_fixed_baseline_errors": 12,
+          "treatment_broke_baseline_correct": 15,
+          "p_value_two_sided_exact": 0.701108,
+          "p_value_one_sided_improvement": 0.778966,
+          "chi2_continuity_corrected": 0.1481,
+          "odds_ratio": 0.8,
+          "cohens_g": -0.0556,
+          "statistically_significant_alpha_0_05": false
+        },
+        "escalation_rho_vs_base_untuned": {
+          "n_pairs": 45,
+          "rho_baseline": 0.2222,
+          "rho_treatment": 0.7333,
+          "delta_rho": -0.5111,
+          "relative_reduction_pct": -230.0,
+          "both_escalate": 7,
+          "baseline_only_escalate": 3,
+          "treatment_only_escalate": 26,
+          "both_automated": 9,
+          "chi2_continuity_corrected": 16.6897,
+          "p_value_two_sided_exact": 1.5e-05,
+          "p_value_one_sided_reduction": 0.999999,
+          "odds_ratio": 0.1154,
+          "cohens_g": -0.3966,
+          "alpha": 0.05,
+          "statistically_significant": false
+        },
+        "escalation_rho_vs_base_fewshot": {
+          "n_pairs": 45,
+          "rho_baseline": 0.0,
+          "rho_treatment": 0.7333,
+          "delta_rho": -0.7333,
+          "relative_reduction_pct": 0.0,
+          "both_escalate": 0,
+          "baseline_only_escalate": 0,
+          "treatment_only_escalate": 33,
+          "both_automated": 12,
+          "chi2_continuity_corrected": 31.0303,
+          "p_value_two_sided_exact": 0.0,
+          "p_value_one_sided_reduction": 1.0,
+          "odds_ratio": 0.0,
+          "cohens_g": -0.5,
+          "alpha": 0.05,
+          "statistically_significant": false
+        }
+      }
+    }
+  ],
+  "tuned_lora_majority_vote_mcnemar": {
+    "ensemble_accuracy": 0.3333,
+    "ensemble_macro_f1": 0.1667,
+    "ensemble_escalation_rate_rho": 0.0,
+    "correctness_vs_base_untuned": {
+      "n_pairs": 45,
+      "baseline_accuracy": 0.3556,
+      "treatment_accuracy": 0.3333,
+      "delta_accuracy": -0.0222,
+      "treatment_fixed_baseline_errors": 5,
+      "treatment_broke_baseline_correct": 6,
+      "p_value_two_sided_exact": 1.0,
+      "p_value_one_sided_improvement": 0.725586,
+      "chi2_continuity_corrected": 0.0,
+      "odds_ratio": 0.8333,
+      "cohens_g": -0.0455,
+      "statistically_significant_alpha_0_05": false
+    },
+    "correctness_vs_base_fewshot": {
+      "n_pairs": 45,
+      "baseline_accuracy": 0.3333,
+      "treatment_accuracy": 0.3333,
+      "delta_accuracy": 0.0,
+      "treatment_fixed_baseline_errors": 0,
+      "treatment_broke_baseline_correct": 0,
+      "p_value_two_sided_exact": 1.0,
+      "p_value_one_sided_improvement": 1.0,
+      "chi2_continuity_corrected": 0.0,
+      "odds_ratio": 1.0,
+      "cohens_g": 0.0,
+      "statistically_significant_alpha_0_05": false
+    },
+    "correctness_vs_rules_baseline": {
+      "n_pairs": 45,
+      "baseline_accuracy": 0.4444,
+      "treatment_accuracy": 0.3333,
+      "delta_accuracy": -0.1111,
+      "treatment_fixed_baseline_errors": 4,
+      "treatment_broke_baseline_correct": 9,
+      "p_value_two_sided_exact": 0.266846,
+      "p_value_one_sided_improvement": 0.953857,
+      "chi2_continuity_corrected": 1.2308,
+      "odds_ratio": 0.4444,
+      "cohens_g": -0.1923,
+      "statistically_significant_alpha_0_05": false
+    },
+    "escalation_rho_vs_base_untuned": {
+      "n_pairs": 45,
+      "rho_baseline": 0.2222,
+      "rho_treatment": 0.0,
+      "delta_rho": 0.2222,
+      "relative_reduction_pct": 100.0,
+      "both_escalate": 0,
+      "baseline_only_escalate": 10,
+      "treatment_only_escalate": 0,
+      "both_automated": 35,
+      "chi2_continuity_corrected": 8.1,
+      "p_value_two_sided_exact": 0.001953,
+      "p_value_one_sided_reduction": 0.000977,
+      "odds_ratio": 9999.0,
+      "cohens_g": 0.5,
+      "alpha": 0.05,
+      "statistically_significant": true
+    },
+    "escalation_rho_vs_base_fewshot": {
+      "n_pairs": 45,
+      "rho_baseline": 0.0,
+      "rho_treatment": 0.0,
+      "delta_rho": 0.0,
+      "relative_reduction_pct": 0.0,
+      "both_escalate": 0,
+      "baseline_only_escalate": 0,
+      "treatment_only_escalate": 0,
+      "both_automated": 45,
+      "chi2_continuity_corrected": 0.0,
+      "p_value_two_sided_exact": 1.0,
+      "p_value_one_sided_reduction": 1.0,
+      "odds_ratio": 1.0,
+      "cohens_g": 0.0,
+      "alpha": 0.05,
+      "statistically_significant": false
+    },
+    "escalation_rho_vs_rules_baseline": {
+      "n_pairs": 45,
+      "rho_baseline": 0.7333,
+      "rho_treatment": 0.0,
+      "delta_rho": 0.7333,
+      "relative_reduction_pct": 100.0,
+      "both_escalate": 0,
+      "baseline_only_escalate": 33,
+      "treatment_only_escalate": 0,
+      "both_automated": 12,
+      "chi2_continuity_corrected": 31.0303,
+      "p_value_two_sided_exact": 0.0,
+      "p_value_one_sided_reduction": 0.0,
+      "odds_ratio": 9999.0,
+      "cohens_g": 0.5,
+      "alpha": 0.05,
+      "statistically_significant": true
+    }
+  },
+  "promoted_active_adapter": "artifacts\\active_adapter"
+}

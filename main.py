@@ -113,8 +113,8 @@ def cli_main() -> None:
         "--provider",
         type=str,
         default=None,
-        choices=["qlora_local", "groq", "mock", "mock_baseline", "mock_adversarial"],
-        help="Auditor model provider (endpoint substitution).",
+        choices=["qlora_local", "qlora_peft", "groq", "mock", "mock_baseline", "mock_adversarial"],
+        help="Auditor model provider (default: qlora_local — trained QLoRA model replacing Groq).",
     )
     parser.add_argument("--amount-usd", type=float, default=None, help="Override dispute dollar amount.")
     parser.add_argument("--hitl-threshold", type=float, default=None, help="Regulatory HITL dollar threshold.")

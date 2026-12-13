@@ -182,7 +182,7 @@ class TriggerDisputeRequest(BaseModel):
     order_id: str
     amount_usd: Optional[float] = None
     customer_claim: Optional[str] = None
-    provider_override: Optional[Literal["qlora_local", "groq", "mock"]] = None
+    provider_override: Optional[Literal["qlora_local", "qlora_peft", "groq", "mock"]] = None
 
 
 class PolicyUpdateRequest(BaseModel):
@@ -190,7 +190,7 @@ class PolicyUpdateRequest(BaseModel):
 
     hitl_amount_threshold_usd: Optional[float] = Field(default=None, ge=0.0)
     verification_confidence_tau: Optional[float] = Field(default=None, ge=0.0, le=1.0)
-    auditor_provider: Optional[Literal["qlora_local", "groq", "mock"]] = None
+    auditor_provider: Optional[Literal["qlora_local", "qlora_peft", "groq", "mock"]] = None
 
 
 # Backward-compatible Sentinel Recover v1 structured response models

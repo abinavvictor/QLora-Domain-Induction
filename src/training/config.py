@@ -40,7 +40,7 @@ class BaseModelPreset:
     hidden_size: int
     num_layers: int
     min_vram_gb_nf4: int
-    role: Literal["treatment_8b", "ablation_b_70b"]
+    role: Literal["treatment_8b", "ablation_b_70b", "local_cpu_lora"]
 
 
 BASE_MODEL_PRESETS: Dict[str, BaseModelPreset] = {
@@ -79,6 +79,15 @@ BASE_MODEL_PRESETS: Dict[str, BaseModelPreset] = {
         num_layers=80,
         min_vram_gb_nf4=48,
         role="ablation_b_70b",
+    ),
+    "qwen25_05b": BaseModelPreset(
+        name="qwen25_05b",
+        hf_model_id="Qwen/Qwen2.5-0.5B-Instruct",
+        params_billions=0.494,
+        hidden_size=896,
+        num_layers=24,
+        min_vram_gb_nf4=0,
+        role="local_cpu_lora",
     ),
 }
 

@@ -18,15 +18,104 @@ Runs in two modes:
 
 from __future__ import annotations
 
+import importlib.util
+import json
 import os
 import time
 import uuid
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
 
 from src.models.provider import DeterministicMockProvider
+
+
+def _peft_stack_available() -> bool:
+    """Return True when torch, transformers, and peft are installed."""
+    return all(
+        importlib.util.find_spec(pkg) is not None
+        for pkg in ("torch", "transformers", "peft")
+    )
+
+
+def discover_trained_adapter(
+    adapter_path: Optional[str] = None,
+    artifacts_dir: Optional[Path] = None,
+) -> Optional[Dict[str, Any]]:
+    """Locate a trained PEFT LoRA adapter directory on disk.
+
+    Search order:
+      1. Explicit `adapter_path` (or `QLORA_ADAPTER_PATH` env var)
+      2. `<artifacts_dir>/active_adapter` (auto-promoted by Algorithm 1)
+      3. `best_run.adapter_output_dir` recorded in `<artifacts_dir>/domain_induction_summary.json`
+
+    Returns metadata dict if `adapter_config.json` exists, else None.
+    """
+    art_root = artifacts_dir or (Path.cwd() / "artifacts")
+    candidates: List[Path] = []
+
+    if adapter_path:
+        candidates.append(Path(adapter_path))
+    if artifacts_dir is not None:
+        candidates.append(art_root / "active_adapter")
+    else:
+        raw_env_path = os.getenv("QLORA_ADAPTER_PATH", "").strip()
+        if raw_env_path:
+            candidates.append(Path(raw_env_path))
+        candidates.append(art_root / "active_adapter")
+
+    summary_file = art_root / "domain_induction_summary.json"
+    if summary_file.exists():
+        try:
+            summary = json.loads(summary_file.read_text(encoding="utf-8"))
+            best = summary.get("best_run") or {}
+            if best.get("adapter_output_dir"):
+                candidates.append(Path(best["adapter_output_dir"]))
+        except Exception:
+            pass
+
+    seen: set[str] = set()
+    for cand in candidates:
+        resolved = str(cand.resolve())
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        cfg_file = cand / "adapter_config.json"
+        if cfg_file.exists():
+            adapter_cfg: Dict[str, Any] = {}
+            manifest: Dict[str, Any] = {}
+            try:
+                adapter_cfg = json.loads(cfg_file.read_text(encoding="utf-8"))
+            except Exception:
+                pass
+            manifest_file = cand / "adapter_manifest.json"
+            if manifest_file.exists():
+                try:
+                    manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
+                except Exception:
+                    pass
+            base_model = (
+                manifest.get("base_model_id")
+                or adapter_cfg.get("base_model_name_or_path")
+                or os.getenv("QLORA_BASE_MODEL_ID", "meta-llama/Llama-3.1-8B-Instruct")
+            )
+            adapter_name = (
+                manifest.get("adapter_name")
+                or os.getenv("QLORA_ADAPTER_NAME", "chargeback-v1")
+            )
+            return {
+                "adapter_path": str(cand),
+                "adapter_name": adapter_name,
+                "base_model_id": base_model,
+                "lora_r": adapter_cfg.get("r"),
+                "lora_alpha": adapter_cfg.get("lora_alpha"),
+                "val_loss": manifest.get("val_loss"),
+                "run_id": manifest.get("run_id"),
+            }
+
+    return None
 
 
 class ChatMessage(BaseModel):
@@ -55,11 +144,48 @@ class ActivateAdapterRequest(BaseModel):
 class LoRAServingEngine:
     """Manages base quantized model + hot-swappable LoRA adapters."""
 
-    def __init__(self, backend: str = "mock", base_model_id: str = "meta-llama/Llama-3.1-8B-Instruct") -> None:
-        self.backend = backend
-        self.base_model_id = base_model_id
+    def __init__(
+        self,
+        backend: str = "auto",
+        base_model_id: str = "meta-llama/Llama-3.1-8B-Instruct",
+        adapter_path: Optional[str] = None,
+        adapter_name: Optional[str] = None,
+        artifacts_dir: Optional[Path] = None,
+    ) -> None:
+        discovered = discover_trained_adapter(
+            adapter_path=adapter_path,
+            artifacts_dir=artifacts_dir,
+        )
+        self.discovered_adapter: Optional[Dict[str, Any]] = discovered
+        self.base_model_id = (
+            (discovered or {}).get("base_model_id")
+            if base_model_id == "meta-llama/Llama-3.1-8B-Instruct" and discovered
+            else base_model_id
+        )
+
+        if backend == "auto":
+            if discovered is not None and _peft_stack_available():
+                self.backend = "peft"
+                self.adapter_status = "trained_peft_adapter_auto_loaded"
+            elif discovered is not None:
+                self.backend = "mock"
+                self.adapter_status = (
+                    "trained_adapter_found_but_peft_dependencies_missing_install_qlora_extra"
+                )
+            else:
+                self.backend = "mock"
+                self.adapter_status = (
+                    "no_trained_adapter_weights_in_artifacts_using_mock_fallback"
+                )
+        else:
+            self.backend = backend
+            self.adapter_status = (
+                "peft_backend_explicit" if backend == "peft" else "mock_backend_explicit"
+            )
+
         self.adapters: Dict[str, str] = {"chargeback-v1": "builtin://mock-tuned-adapter"}
         self.active_adapter: Optional[str] = "chargeback-v1"
+        self.trained_adapter_loaded: bool = False
         self._tokenizer: Any = None
         self._model: Any = None
         self._mock_tuned = DeterministicMockProvider(profile="tuned", model_label="qlora://chargeback-v1")
@@ -67,25 +193,64 @@ class LoRAServingEngine:
 
         if self.backend == "peft":
             self._init_peft_base()
+            if discovered is not None:
+                target_name = adapter_name or discovered["adapter_name"]
+                self.load_adapter(
+                    adapter_name=target_name,
+                    adapter_path=discovered["adapter_path"],
+                    activate=True,
+                )
+                self.trained_adapter_loaded = True
+                self.adapter_status = f"trained_peft_adapter_loaded:{target_name}"
 
     def _init_peft_base(self) -> None:
         import torch
-        from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
+        from transformers import AutoModelForCausalLM, AutoTokenizer
 
-        bnb = BitsAndBytesConfig(
-            load_in_4bit=True,
-            bnb_4bit_quant_type="nf4",
-            bnb_4bit_use_double_quant=True,
-            bnb_4bit_compute_dtype=torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16,
-        )
-        self._tokenizer = AutoTokenizer.from_pretrained(self.base_model_id, use_fast=True)
+        local_hf_hub = Path.cwd() / "artifacts" / "hf_cache" / "hub"
+        hf_cache_dir = str(local_hf_hub) if local_hf_hub.exists() else None
+        load_local_only = False
+        if hf_cache_dir is not None:
+            try:
+                self._tokenizer = AutoTokenizer.from_pretrained(
+                    self.base_model_id, use_fast=True, cache_dir=hf_cache_dir, local_files_only=True
+                )
+                load_local_only = True
+            except Exception:
+                self._tokenizer = AutoTokenizer.from_pretrained(
+                    self.base_model_id, use_fast=True, cache_dir=hf_cache_dir
+                )
+        else:
+            self._tokenizer = AutoTokenizer.from_pretrained(self.base_model_id, use_fast=True)
+
         if self._tokenizer.pad_token is None:
             self._tokenizer.pad_token = self._tokenizer.eos_token
-        self._model = AutoModelForCausalLM.from_pretrained(
-            self.base_model_id,
-            quantization_config=bnb,
-            device_map="auto",
-        )
+
+        if torch.cuda.is_available():
+            from transformers import BitsAndBytesConfig
+
+            bnb = BitsAndBytesConfig(
+                load_in_4bit=True,
+                bnb_4bit_quant_type="nf4",
+                bnb_4bit_use_double_quant=True,
+                bnb_4bit_compute_dtype=torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16,
+            )
+            self._model = AutoModelForCausalLM.from_pretrained(
+                self.base_model_id,
+                quantization_config=bnb,
+                device_map="auto",
+                cache_dir=hf_cache_dir,
+                local_files_only=load_local_only,
+            )
+        else:
+            # CPU / Apple Silicon fallback when CUDA is unavailable
+            self._model = AutoModelForCausalLM.from_pretrained(
+                self.base_model_id,
+                torch_dtype=torch.float32,
+                low_cpu_mem_usage=True,
+                cache_dir=hf_cache_dir,
+                local_files_only=load_local_only,
+            )
         self.adapters.clear()
         self.active_adapter = None
 
@@ -101,6 +266,8 @@ class LoRAServingEngine:
                 self._model.load_adapter(adapter_path, adapter_name=adapter_name)
             if activate:
                 self._model.set_adapter(adapter_name)
+            self.trained_adapter_loaded = True
+            self.adapter_status = f"trained_peft_adapter_loaded:{adapter_name}"
         self.adapters[adapter_name] = adapter_path
         if activate:
             self.active_adapter = adapter_name
@@ -126,29 +293,35 @@ class LoRAServingEngine:
     async def complete(self, req: ChatCompletionRequest) -> Dict[str, Any]:
         t0 = time.perf_counter()
         requested_adapter = (req.extra_body or {}).get("adapter_name") or self.active_adapter
+        effective_adapter = (
+            requested_adapter
+            if (requested_adapter == "base_untuned" or (requested_adapter and requested_adapter in self.adapters))
+            else self.active_adapter
+        )
         msgs = [{"role": m.role, "content": m.content} for m in req.messages]
 
         if self.backend == "peft":
             import torch
 
-            if requested_adapter and requested_adapter in self.adapters:
+            if effective_adapter and effective_adapter in self.adapters:
                 self._model.enable_adapter_layers()
-                self._model.set_adapter(requested_adapter)
-            elif requested_adapter == "base_untuned":
+                self._model.set_adapter(effective_adapter)
+            elif effective_adapter == "base_untuned":
                 self._model.disable_adapter_layers()
 
             prompt_text = self._tokenizer.apply_chat_template(
                 msgs, tokenize=False, add_generation_prompt=True
             )
             inputs = self._tokenizer(prompt_text, return_tensors="pt").to(self._model.device)
+            gen_kwargs: Dict[str, Any] = {
+                "max_new_tokens": req.max_tokens,
+                "do_sample": (req.temperature > 0.0),
+                "pad_token_id": self._tokenizer.eos_token_id,
+            }
+            if req.temperature > 0.0:
+                gen_kwargs["temperature"] = req.temperature
             with torch.no_grad():
-                out = self._model.generate(
-                    **inputs,
-                    max_new_tokens=req.max_tokens,
-                    do_sample=(req.temperature > 0.0),
-                    temperature=req.temperature if req.temperature > 0.0 else None,
-                    pad_token_id=self._tokenizer.eos_token_id,
-                )
+                out = self._model.generate(**inputs, **gen_kwargs)
             gen_ids = out[0][inputs["input_ids"].shape[1] :]
             content = self._tokenizer.decode(gen_ids, skip_special_tokens=True).strip()
             prompt_tokens = int(inputs["input_ids"].shape[1])
@@ -169,7 +342,7 @@ class LoRAServingEngine:
             "id": f"chatcmpl-{uuid.uuid4().hex[:12]}",
             "object": "chat.completion",
             "created": int(time.time()),
-            "model": requested_adapter or self.base_model_id,
+            "model": effective_adapter or self.base_model_id,
             "choices": [
                 {
                     "index": 0,
@@ -184,7 +357,8 @@ class LoRAServingEngine:
             },
             "x_qlora_meta": {
                 "backend": self.backend,
-                "active_adapter": requested_adapter or "base_untuned",
+                "trained_adapter_loaded": self.trained_adapter_loaded,
+                "active_adapter": effective_adapter or "base_untuned",
                 "latency_ms": latency_ms,
             },
         }
@@ -193,12 +367,26 @@ class LoRAServingEngine:
 def create_lora_server_app(
     backend: Optional[str] = None,
     base_model_id: Optional[str] = None,
+    adapter_path: Optional[str] = None,
+    adapter_name: Optional[str] = None,
+    artifacts_dir: Optional[Path] = None,
 ) -> FastAPI:
-    selected_backend = backend or os.getenv("QLORA_SERVING_BACKEND", "mock")
+    from dotenv import load_dotenv
+
+    load_dotenv()
+    selected_backend = backend or os.getenv("QLORA_SERVING_BACKEND", "auto")
     selected_model = base_model_id or os.getenv(
         "QLORA_BASE_MODEL_ID", "meta-llama/Llama-3.1-8B-Instruct"
     )
-    engine = LoRAServingEngine(backend=selected_backend, base_model_id=selected_model)
+    selected_adapter_path = adapter_path or os.getenv("QLORA_ADAPTER_PATH")
+    selected_adapter_name = adapter_name or os.getenv("QLORA_ADAPTER_NAME")
+    engine = LoRAServingEngine(
+        backend=selected_backend,
+        base_model_id=selected_model,
+        adapter_path=selected_adapter_path,
+        adapter_name=selected_adapter_name,
+        artifacts_dir=artifacts_dir,
+    )
 
     app = FastAPI(
         title="QLoRA Local Hot-Swappable Inference Server",
@@ -209,12 +397,21 @@ def create_lora_server_app(
 
     @app.get("/health")
     async def health() -> Dict[str, Any]:
+        active_path = (
+            engine.adapters.get(engine.active_adapter)
+            if engine.active_adapter
+            else None
+        )
         return {
             "status": "ok",
             "backend": engine.backend,
+            "trained_adapter_loaded": engine.trained_adapter_loaded,
+            "adapter_status": engine.adapter_status,
             "base_model_id": engine.base_model_id,
             "active_adapter": engine.active_adapter,
+            "active_adapter_path": active_path,
             "loaded_adapters": list(engine.adapters.keys()),
+            "discovered_adapter": engine.discovered_adapter,
         }
 
     @app.get("/v1/models")
@@ -252,9 +449,25 @@ def create_lora_server_app(
     return app
 
 
-lora_app = create_lora_server_app()
+class _LazyLoRAASGIApp:
+    """Defer PEFT model weight loading until the ASGI server actually starts."""
+
+    def __init__(self) -> None:
+        self._app: Optional[FastAPI] = None
+
+    def _get_app(self) -> FastAPI:
+        if self._app is None:
+            self._app = create_lora_server_app()
+        return self._app
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        app = self._get_app()
+        await app(scope, receive, send)
+
+
+lora_app = _LazyLoRAASGIApp()
 
 if __name__ == "__main__":
     import uvicorn
 
-    uvicorn.run(lora_app, host="127.0.0.1", port=8001)
+    uvicorn.run(create_lora_server_app(), host="127.0.0.1", port=8001)

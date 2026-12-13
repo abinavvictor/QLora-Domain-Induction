@@ -75,9 +75,16 @@ def train_qlora_adapter(
     base_model_preset: str = "llama31_8b",
     class_weights: Optional[Dict[str, float]] = None,
     dry_run: bool = False,
+    allow_cpu_lora: bool = False,
+    max_steps: int = -1,
     run_id: str = "qlora-run-001",
 ) -> TrainingRunResult:
-    """Execute Steps 6-10 of Algorithm 1: QuantizeNF4 -> AttachLoRA -> SFTTrain -> ValidationLoss."""
+    """Execute Steps 6-10 of Algorithm 1: QuantizeNF4 -> AttachLoRA -> SFTTrain -> ValidationLoss.
+
+    When `allow_cpu_lora=True` and CUDA is unavailable, executes real full-precision
+    PEFT LoRA fine-tuning on CPU (intended for compact models like `qwen25_05b`) and
+    writes genuine `adapter_config.json` + `adapter_model.safetensors` weights.
+    """
     t0 = time.perf_counter()
     preset: BaseModelPreset = BASE_MODEL_PRESETS.get(
         base_model_preset, BASE_MODEL_PRESETS["llama31_8b"]
@@ -131,58 +138,87 @@ def train_qlora_adapter(
             ),
         )
 
-    # Real GPU QLoRA Training Path (requires `uv sync --extra qlora` + CUDA GPU)
+    # Real QLoRA (CUDA GPU 4-bit NF4) or CPU LoRA Training Path
     try:
+        import inspect
         import torch
         from datasets import Dataset
-        from peft import LoraConfig, prepare_model_for_kbit_training
+        from peft import LoraConfig, get_peft_model, prepare_model_for_kbit_training
         from transformers import (
             AutoModelForCausalLM,
             AutoTokenizer,
-            BitsAndBytesConfig,
             EarlyStoppingCallback,
-            TrainingArguments,
         )
-        from trl import SFTTrainer
+        from trl import SFTConfig, SFTTrainer
     except ImportError as exc:
         raise RuntimeError(
-            "QLoRA GPU dependencies are not installed. Install with: `uv sync --extra qlora`"
+            "QLoRA/PEFT dependencies are not installed. Install with: `uv sync --extra qlora` "
+            "(or CPU PyTorch + transformers + peft + trl + datasets + accelerate)."
         ) from exc
 
-    if not torch.cuda.is_available():
+    use_cuda = torch.cuda.is_available()
+    if not use_cuda and not allow_cpu_lora:
         raise RuntimeError(
             "CUDA GPU is required for real 4-bit NF4 QLoRA training. "
-            "Use `dry_run=True` on CPU or run `scripts/train_qlora.py` on a 16-24GB GPU / Colab."
+            "Use `--execute-cpu --base-model qwen25_05b` for real CPU LoRA training, "
+            "or run `--execute-gpu` on a 16-24GB GPU / Colab."
         )
 
-    compute_dtype = (
-        torch.bfloat16
-        if hyperparams.quantization.bnb_4bit_compute_dtype == "bfloat16"
-        and torch.cuda.is_bf16_supported()
-        else torch.float16
-    )
-
-    # Algorithm 1 Step 6: M_q <- QuantizeNF4(M_base)
-    bnb_config = BitsAndBytesConfig(
-        load_in_4bit=hyperparams.quantization.load_in_4bit,
-        bnb_4bit_quant_type=hyperparams.quantization.bnb_4bit_quant_type,
-        bnb_4bit_use_double_quant=hyperparams.quantization.bnb_4bit_use_double_quant,
-        bnb_4bit_compute_dtype=compute_dtype,
-    )
-
-    tokenizer = AutoTokenizer.from_pretrained(preset.hf_model_id, use_fast=True)
+    local_hf_hub = Path.cwd() / "artifacts" / "hf_cache" / "hub"
+    hf_cache_dir = str(local_hf_hub) if local_hf_hub.exists() else None
+    load_local_only = False
+    if hf_cache_dir is not None:
+        try:
+            tokenizer = AutoTokenizer.from_pretrained(
+                preset.hf_model_id, use_fast=True, cache_dir=hf_cache_dir, local_files_only=True
+            )
+            load_local_only = True
+        except Exception:
+            tokenizer = AutoTokenizer.from_pretrained(
+                preset.hf_model_id, use_fast=True, cache_dir=hf_cache_dir
+            )
+    else:
+        tokenizer = AutoTokenizer.from_pretrained(preset.hf_model_id, use_fast=True)
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
     tokenizer.padding_side = "right"
 
-    model = AutoModelForCausalLM.from_pretrained(
-        preset.hf_model_id,
-        quantization_config=bnb_config,
-        device_map="auto",
-        torch_dtype=compute_dtype,
-    )
-    model.config.use_cache = False
-    model = prepare_model_for_kbit_training(model, use_gradient_checkpointing=True)
+    if use_cuda:
+        from transformers import BitsAndBytesConfig
+
+        compute_dtype = (
+            torch.bfloat16
+            if hyperparams.quantization.bnb_4bit_compute_dtype == "bfloat16"
+            and torch.cuda.is_bf16_supported()
+            else torch.float16
+        )
+        # Algorithm 1 Step 6: M_q <- QuantizeNF4(M_base)
+        bnb_config = BitsAndBytesConfig(
+            load_in_4bit=hyperparams.quantization.load_in_4bit,
+            bnb_4bit_quant_type=hyperparams.quantization.bnb_4bit_quant_type,
+            bnb_4bit_use_double_quant=hyperparams.quantization.bnb_4bit_use_double_quant,
+            bnb_4bit_compute_dtype=compute_dtype,
+        )
+        model = AutoModelForCausalLM.from_pretrained(
+            preset.hf_model_id,
+            quantization_config=bnb_config,
+            device_map="auto",
+            torch_dtype=compute_dtype,
+            cache_dir=hf_cache_dir,
+            local_files_only=load_local_only,
+        )
+        model.config.use_cache = False
+        model = prepare_model_for_kbit_training(model, use_gradient_checkpointing=True)
+    else:
+        compute_dtype = torch.float32
+        model = AutoModelForCausalLM.from_pretrained(
+            preset.hf_model_id,
+            torch_dtype=torch.float32,
+            low_cpu_mem_usage=True,
+            cache_dir=hf_cache_dir,
+            local_files_only=load_local_only,
+        )
+        model.config.use_cache = False
 
     # Algorithm 1 Step 8: M_h <- AttachLoRA(M_q, h)
     peft_config = LoraConfig(
@@ -193,6 +229,7 @@ def train_qlora_adapter(
         bias="none",
         task_type="CAUSAL_LM",
     )
+    model = get_peft_model(model, peft_config)
 
     def _format_row(row: Dict[str, Any]) -> Dict[str, Any]:
         if hasattr(tokenizer, "apply_chat_template") and row.get("messages"):
@@ -209,30 +246,47 @@ def train_qlora_adapter(
     train_ds = Dataset.from_list([_format_row(r) for r in train_rows])
     val_ds = Dataset.from_list([_format_row(r) for r in val_rows])
 
-    training_args = TrainingArguments(
-        output_dir=str(output_dir),
-        num_train_epochs=hyperparams.num_train_epochs,
-        per_device_train_batch_size=hyperparams.per_device_train_batch_size,
-        per_device_eval_batch_size=hyperparams.per_device_train_batch_size,
-        gradient_accumulation_steps=hyperparams.gradient_accumulation_steps,
-        learning_rate=hyperparams.learning_rate,
-        lr_scheduler_type="cosine",
-        warmup_ratio=hyperparams.warmup_ratio,
-        weight_decay=hyperparams.weight_decay,
-        bf16=(compute_dtype == torch.bfloat16),
-        fp16=(compute_dtype == torch.float16),
-        logging_steps=10,
-        eval_strategy="epoch",
-        save_strategy="epoch",
-        load_best_model_at_end=True,
-        metric_for_best_model="eval_loss",
-        greater_is_better=False,
-        save_total_limit=2,
-        optim="paged_adamw_8bit",
-        gradient_checkpointing=True,
-        seed=hyperparams.seed,
-        report_to="none",
-    )
+    eval_mode = "steps" if max_steps > 0 else "epoch"
+    eval_steps = max(1, max_steps // 2) if max_steps > 0 else None
+
+    sft_sig = inspect.signature(SFTConfig.__init__).parameters
+    sft_kwargs: Dict[str, Any] = {
+        "output_dir": str(output_dir),
+        "num_train_epochs": hyperparams.num_train_epochs,
+        "max_steps": max_steps,
+        "per_device_train_batch_size": hyperparams.per_device_train_batch_size if use_cuda else 1,
+        "per_device_eval_batch_size": hyperparams.per_device_train_batch_size if use_cuda else 1,
+        "gradient_accumulation_steps": hyperparams.gradient_accumulation_steps if use_cuda else 4,
+        "learning_rate": hyperparams.learning_rate,
+        "lr_scheduler_type": "cosine",
+        "weight_decay": hyperparams.weight_decay,
+        "bf16": use_cuda and (compute_dtype == torch.bfloat16),
+        "fp16": use_cuda and (compute_dtype == torch.float16),
+        "use_cpu": not use_cuda,
+        "logging_steps": 5 if not use_cuda else 10,
+        "eval_strategy": eval_mode,
+        "save_strategy": eval_mode,
+        "load_best_model_at_end": True,
+        "metric_for_best_model": "eval_loss",
+        "greater_is_better": False,
+        "save_total_limit": 2,
+        "optim": "paged_adamw_8bit" if use_cuda else "adamw_torch",
+        "gradient_checkpointing": use_cuda,
+        "seed": hyperparams.seed,
+        "report_to": "none",
+        "dataset_text_field": "text",
+        "max_length": hyperparams.max_seq_length if use_cuda else min(hyperparams.max_seq_length, 640),
+    }
+    if "warmup_ratio" in sft_sig:
+        sft_kwargs["warmup_ratio"] = hyperparams.warmup_ratio
+    elif "warmup_steps" in sft_sig:
+        est_steps = max_steps if max_steps > 0 else max(1, len(train_rows) * hyperparams.num_train_epochs // 4)
+        sft_kwargs["warmup_steps"] = max(1, int(est_steps * hyperparams.warmup_ratio))
+    if eval_steps is not None:
+        sft_kwargs["eval_steps"] = eval_steps
+        sft_kwargs["save_steps"] = eval_steps
+
+    training_args = SFTConfig(**sft_kwargs)
 
     # Algorithm 1 Step 9: M_h <- SFTTrain(M_h, D_train, h)
     trainer = SFTTrainer(
@@ -240,7 +294,6 @@ def train_qlora_adapter(
         args=training_args,
         train_dataset=train_ds,
         eval_dataset=val_ds,
-        peft_config=peft_config,
         processing_class=tokenizer,
         callbacks=[
             EarlyStoppingCallback(
@@ -270,5 +323,9 @@ def train_qlora_adapter(
         duration_seconds=round(time.perf_counter() - t0, 2),
         param_budget=param_budget,
         library_versions=lib_versions,
-        notes="QLoRA NF4 training completed on CUDA GPU and adapter saved.",
+        notes=(
+            "QLoRA NF4 training completed on CUDA GPU and adapter saved."
+            if use_cuda
+            else "Real PEFT LoRA training completed on CPU (float32) and adapter saved."
+        ),
     )

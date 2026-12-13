@@ -1,0 +1,55 @@
+{
+  "provenance": {
+    "dataset_name": "CFPB Consumer Complaint Database (Real Public Complaints)",
+    "upstream_source": "https://www.consumerfinance.gov/data-research/consumer-complaints/",
+    "hf_parquet_mirror": "Mouwiya/cfpb-consumer-complaints",
+    "license": "CC0 1.0 Universal (Public Domain Dedication; U.S. Government Work 17 U.S.C. \u00a7 105)",
+    "pii_note": "Narratives pre-scrubbed by CFPB (XXXX tokens); no re-identification attempted.",
+    "caveat": "Complaints reflect consumer allegations and company-reported closure categories, not adjudicated legal findings.",
+    "label_mapping": "approve='Closed with monetary relief', deny='Closed with explanation', escalate='Closed with non-monetary relief'"
+  },
+  "generated_at_utc": "2026-12-12T19:37:13.453818+00:00",
+  "random_seed": 42,
+  "deduplication": {
+    "input_count": 450,
+    "output_count": 450,
+    "removed_count": 0,
+    "similarity_threshold": 0.9,
+    "max_per_cluster": 1,
+    "clusters_formed": 450
+  },
+  "split_sizes": {
+    "total_deduped": 450,
+    "D_train": 292,
+    "D_val": 67,
+    "D_eval": 91
+  },
+  "class_distribution": {
+    "D_train": {
+      "deny": 97,
+      "escalate": 97,
+      "approve": 98
+    },
+    "D_val": {
+      "approve": 22,
+      "escalate": 23,
+      "deny": 22
+    },
+    "D_eval": {
+      "approve": 30,
+      "deny": 31,
+      "escalate": 30
+    }
+  },
+  "split_hashes": {
+    "D_train_sha256": "98463f3e146bc4ea994b9adeb6eb5f3cebdd7c0c7ac3f0e91a60de5df54ddbaf",
+    "D_val_sha256": "133a7f439c0cea7c4a7b12ab51384f87d6f4e0eca2c03f0bd4fb26d106dae4cb",
+    "D_eval_sha256": "d59f61cae0872376bebe46f92b2b9f9a31af57e6fd4f86bb9f0b06995161a49c"
+  },
+  "file_paths": {
+    "raw_deduped": "artifacts\\cfpb_splits\\cfpb_raw_deduped.jsonl",
+    "train": "artifacts\\cfpb_splits\\train.jsonl",
+    "val": "artifacts\\cfpb_splits\\val.jsonl",
+    "eval": "artifacts\\cfpb_splits\\eval.jsonl"
+  }
+}

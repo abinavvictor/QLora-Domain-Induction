@@ -24,15 +24,22 @@ class Settings(BaseSettings):
     )
 
     # Model provider selection (Section VI-E endpoint substitution)
-    auditor_provider: Literal["qlora_local", "groq", "mock"] = Field(
-        default="mock",
+    # Default is "qlora_local" (M_tuned) — replaces legacy Groq baseline in production.
+    # "qlora_peft" loads the trained adapter directly in-process.
+    # "groq" is retained solely as the Section VIII evaluation baseline (M_base).
+    auditor_provider: Literal["qlora_local", "qlora_peft", "groq", "mock"] = Field(
+        default="qlora_local",
         alias="AUDITOR_PROVIDER",
     )
 
-    # Local QLoRA hot-swappable inference server (M_tuned)
+    # Local QLoRA hot-swappable inference server & trained adapter paths (M_tuned)
     qlora_base_url: str = Field(
         default="http://127.0.0.1:8001/v1",
         alias="QLORA_BASE_URL",
+    )
+    qlora_base_model_id: str = Field(
+        default="meta-llama/Llama-3.1-8B-Instruct",
+        alias="QLORA_BASE_MODEL_ID",
     )
     qlora_model_name: str = Field(
         default="sentinel-auditor-qlora-8b",
@@ -42,12 +49,20 @@ class Settings(BaseSettings):
         default="chargeback-v1",
         alias="QLORA_ADAPTER_NAME",
     )
+    qlora_adapter_path: str = Field(
+        default="artifacts/active_adapter",
+        alias="QLORA_ADAPTER_PATH",
+    )
+    qlora_serving_backend: Literal["auto", "peft", "mock"] = Field(
+        default="auto",
+        alias="QLORA_SERVING_BACKEND",
+    )
     qlora_api_key: str = Field(
         default="local-dev-key",
         alias="QLORA_API_KEY",
     )
 
-    # Groq Baseline (M_base: Llama-3.3-70B)
+    # Legacy Groq Baseline (retained ONLY for Section VIII M_base paired evaluation)
     groq_api_key: str = Field(default="", alias="GROQ_API_KEY")
     groq_model_name: str = Field(
         default="llama-3.3-70b-versatile",

@@ -14,6 +14,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+import httpx
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import HTMLResponse
 
@@ -28,6 +29,7 @@ from src.schema import (
     PolicyUpdateRequest,
     TriggerDisputeRequest,
 )
+from src.serving.lora_server import discover_trained_adapter
 
 
 DASHBOARD_HTML_PATH = Path(__file__).resolve().parent.parent / "dashboard" / "index.html"
@@ -116,6 +118,39 @@ def create_dashboard_app(
         metrics["policy"] = policy.to_dict()
         return metrics
 
+    @app.get("/api/model-status")
+    async def get_model_status() -> Dict[str, Any]:
+        discovered = discover_trained_adapter(
+            adapter_path=None if artifacts_dir is not None else cfg.qlora_adapter_path,
+            artifacts_dir=art_dir,
+        )
+        health_url = cfg.qlora_base_url.rstrip("/")
+        if health_url.endswith("/v1"):
+            health_url = health_url[:-3]
+        health_url = f"{health_url}/health"
+
+        lora_server_reachable = False
+        lora_server_health: Optional[Dict[str, Any]] = None
+        try:
+            async with httpx.AsyncClient(timeout=0.5) as client:
+                resp = await client.get(health_url)
+                if resp.status_code == 200:
+                    lora_server_reachable = True
+                    lora_server_health = resp.json()
+        except Exception:
+            pass
+
+        return {
+            "active_provider": policy.auditor_provider,
+            "groq_replaced_as_default": policy.auditor_provider in ("qlora_local", "qlora_peft"),
+            "qlora_base_url": cfg.qlora_base_url,
+            "qlora_adapter_path": cfg.qlora_adapter_path,
+            "trained_adapter_on_disk": discovered is not None,
+            "discovered_adapter": discovered,
+            "lora_server_reachable": lora_server_reachable,
+            "lora_server_health": lora_server_health,
+        }
+
     @app.get("/api/orders")
     async def list_orders(limit: int = Query(default=50, ge=1, le=500)) -> List[Dict[str, Any]]:
         return repo.list_orders(limit=limit)
@@ -129,17 +164,29 @@ def create_dashboard_app(
         provider_name = req.provider_override or policy.auditor_provider
         provider = create_auditor_provider(provider_name=provider_name, settings=cfg)
 
-        final_state = await run_dispute_workflow(
-            order_id=req.order_id,
-            repository=repo,
-            auditor_provider=provider,
-            settings=cfg,
-            amount_usd=req.amount_usd,
-            customer_claim=req.customer_claim,
-            confidence_tau=policy.verification_confidence_tau,
-            hitl_amount_threshold_usd=policy.hitl_amount_threshold_usd,
-            retry_ceiling=policy.retry_ceiling_b,
-        )
+        try:
+            final_state = await run_dispute_workflow(
+                order_id=req.order_id,
+                repository=repo,
+                auditor_provider=provider,
+                settings=cfg,
+                amount_usd=req.amount_usd,
+                customer_claim=req.customer_claim,
+                confidence_tau=policy.verification_confidence_tau,
+                hitl_amount_threshold_usd=policy.hitl_amount_threshold_usd,
+                retry_ceiling=policy.retry_ceiling_b,
+            )
+        except httpx.ConnectError as exc:
+            raise HTTPException(
+                status_code=503,
+                detail=(
+                    f"Local QLoRA inference server is not reachable at {cfg.qlora_base_url}. "
+                    "Start it with `uv run uvicorn src.serving.lora_server:lora_app --host 127.0.0.1 --port 8001` "
+                    "or switch provider to `qlora_peft` / `mock`."
+                ),
+            ) from exc
+        except (FileNotFoundError, RuntimeError) as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
 
         return {
             "order_id": req.order_id,
