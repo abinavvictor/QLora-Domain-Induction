@@ -13,13 +13,17 @@ from src.data.cfpb_loader import (
     format_cfpb_target_completion,
 )
 from src.evaluation.cfpb_baselines import (
+    CFPB_EXCLUDED_POST_SUBMISSION_FIELDS,
+    CFPB_LEGITIMATE_INTAKE_FIELDS,
     CFPBTfidfLogRegBaseline,
     bootstrap_eval_cis,
     cfpb_rules_baseline,
+    compute_risk_coverage_curve,
     evaluate_cfpb_predictions,
     holm_bonferroni_adjust,
     majority_vote_predictions,
     mcnemar_correctness_test,
+    paired_bootstrap_delta_ci,
     parse_cfpb_output,
     run_cfpb_learnability_cv,
     summarize_seed_stability,
@@ -48,9 +52,12 @@ def test_cfpb_prompt_has_zero_outcome_leakage() -> None:
     )
     assert "Closed with monetary relief" not in prompt
     assert '"resolved_verdict"' not in prompt
+    assert "EXAMPLE BANK" not in prompt  # company identity excluded by default for single-issuer realism
     assert "999001" in prompt
     assert "duplicate charge" in prompt
     assert "CC0" in CFPB_DATASET_PROVENANCE["license"]
+    assert "company" not in CFPB_LEGITIMATE_INTAKE_FIELDS
+    assert "timely_response" in CFPB_EXCLUDED_POST_SUBMISSION_FIELDS
 
 
 def test_cfpb_rules_baseline_and_parser() -> None:
@@ -175,8 +182,26 @@ def test_cfpb_splits_multiseed_error_bars_and_mcnemar(tmp_path) -> None:
     assert stab["per_seed_values"] == [0.0, 0.0, 0.7333]
     assert stab["min"] == 0.0 and stab["max"] == 0.7333
 
-    # 5-fold CV learnability baseline (TF-IDF + LogReg) runs cleanly
+    # Paired bootstrap delta CI & risk-coverage curve
+    pdelta = paired_bootstrap_delta_ci(
+        gold_labels=["approve", "deny", "escalate"] * 10,
+        baseline_preds=["deny"] * 30,
+        treatment_preds=["approve", "deny", "escalate"] * 10,
+        n_resamples=500,
+    )
+    assert pdelta["delta_accuracy"] > 0.5
+    assert pdelta["delta_accuracy_paired_bootstrap_95ci"][0] > 0.0
+
+    rc = compute_risk_coverage_curve(
+        gold_labels=["approve", "deny", "escalate"] * 10,
+        preds=["approve", "deny", "escalate"] * 10,
+        confidences=[0.95] * 30,
+    )
+    assert rc["aurc"] == 0.0
+    assert len(rc["operating_points"]) == 6
+
+    # 3-fold CV learnability baseline (company-free + company sensitivity) runs cleanly
     cv = run_cfpb_learnability_cv(records=rows, n_splits=3)
-    assert "tfidf_logreg_combined" in cv["models"]
-    assert "prespecified_primary_mcnemar" in cv
-    assert "exploratory_mcnemar_holm_bonferroni" in cv
+    assert "tfidf_logreg_combined_no_company" in cv["models"]
+    assert "tfidf_logreg_metadata_no_company" in cv["models"]
+    assert "retrospective_exploratory_mcnemar_holm" in cv

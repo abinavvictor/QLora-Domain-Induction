@@ -28,11 +28,15 @@ from src.data.cfpb_loader import (
     fetch_cfpb_complaints,
 )
 from src.evaluation.cfpb_baselines import (
+    CFPB_EXCLUDED_POST_SUBMISSION_FIELDS,
+    CFPB_INTAKE_FIELDS_WITH_COMPANY,
+    CFPB_LEGITIMATE_INTAKE_FIELDS,
     CFPBTfidfLogRegBaseline,
     cfpb_rules_baseline,
     evaluate_cfpb_predictions,
     holm_bonferroni_adjust,
     mcnemar_correctness_test,
+    paired_bootstrap_delta_ci,
     parse_cfpb_output,
     run_cfpb_learnability_cv,
     summarize_seed_stability,
@@ -100,10 +104,16 @@ def main() -> None:
         for cls in ("approve", "deny", "escalate"):
             ev_45.extend([r for r in ev_91 if r["resolved_verdict"] == cls][:15])
 
-        # Fit TF-IDF + LogReg on D_train=292 and evaluate on BOTH D_eval=91 and D_eval=45
+        # Fit TF-IDF + LogReg on D_train=292 across all 5 ablations (company IN vs OUT)
         split_292_eval: Dict[str, Any] = {"n_train": len(tr_292), "eval_91": {}, "eval_45": {}}
         tfidf_45_by_mode: Dict[str, Dict[str, Any]] = {}
-        for mode in ("narrative_only", "metadata_only", "combined"):
+        for mode in (
+            "narrative_only",
+            "metadata_no_company",
+            "combined_no_company",
+            "metadata_with_company",
+            "combined_with_company",
+        ):
             clf = CFPBTfidfLogRegBaseline(mode=mode, class_weight="balanced", random_seed=42).fit(tr_292)  # type: ignore[arg-type]
             p91, l91 = clf.predict_parsed(ev_91, confidence_tau=args.tau)
             m91 = evaluate_cfpb_predictions(
@@ -176,33 +186,27 @@ def main() -> None:
                 for s in (42, 1337, 2026)
             }
 
-            # ONE prespecified primary comparison: tuned_lora (prespecified seed=42) vs base_untuned
-            primary_llm = mcnemar_correctness_test(
-                bu_m["_correct_flags"], seed_m[42]["_correct_flags"], alpha=0.05
-            )
-            # Exploratory comparisons (Holm-Bonferroni adjusted)
+            def _pair45(base_m: Dict[str, Any], treat_m: Dict[str, Any]) -> Dict[str, Any]:
+                mc = mcnemar_correctness_test(base_m["_correct_flags"], treat_m["_correct_flags"])
+                pb = paired_bootstrap_delta_ci(
+                    gold_labels=gold_45,
+                    baseline_preds=base_m["_predictions"],
+                    treatment_preds=treat_m["_predictions"],
+                    n_resamples=5000,
+                    seed=42,
+                )
+                return {**mc, **pb}
+
+            # ALL N=45 pilot comparisons are explicitly RETROSPECTIVE / EXPLORATORY (not prespecified)
             exploratory_llm = {
-                "tfidf_combined_vs_rules_n45": mcnemar_correctness_test(
-                    r45_m["_correct_flags"], tfidf_45_by_mode["combined"]["_correct_flags"]
-                ),
-                "tfidf_combined_vs_base_untuned_n45": mcnemar_correctness_test(
-                    bu_m["_correct_flags"], tfidf_45_by_mode["combined"]["_correct_flags"]
-                ),
-                "tfidf_combined_vs_tuned_seed42_n45": mcnemar_correctness_test(
-                    seed_m[42]["_correct_flags"], tfidf_45_by_mode["combined"]["_correct_flags"]
-                ),
-                "tuned_seed42_vs_rules_n45": mcnemar_correctness_test(
-                    r45_m["_correct_flags"], seed_m[42]["_correct_flags"]
-                ),
-                "tuned_seed42_vs_fewshot_n45": mcnemar_correctness_test(
-                    bf_m["_correct_flags"], seed_m[42]["_correct_flags"]
-                ),
-                "tuned_seed1337_vs_base_untuned_n45": mcnemar_correctness_test(
-                    bu_m["_correct_flags"], seed_m[1337]["_correct_flags"]
-                ),
-                "tuned_seed2026_vs_base_untuned_n45": mcnemar_correctness_test(
-                    bu_m["_correct_flags"], seed_m[2026]["_correct_flags"]
-                ),
+                "tuned_seed42_vs_base_untuned_n45": _pair45(bu_m, seed_m[42]),
+                "tuned_seed1337_vs_base_untuned_n45": _pair45(bu_m, seed_m[1337]),
+                "tuned_seed2026_vs_base_untuned_n45": _pair45(bu_m, seed_m[2026]),
+                "tuned_seed42_vs_rules_n45": _pair45(r45_m, seed_m[42]),
+                "tuned_seed42_vs_fewshot_n45": _pair45(bf_m, seed_m[42]),
+                "tfidf_no_company_vs_base_untuned_n45": _pair45(bu_m, tfidf_45_by_mode["combined_no_company"]),
+                "tfidf_no_company_vs_tuned_seed42_n45": _pair45(seed_m[42], tfidf_45_by_mode["combined_no_company"]),
+                "tfidf_with_company_vs_tuned_seed42_n45": _pair45(seed_m[42], tfidf_45_by_mode["combined_with_company"]),
             }
             holm_llm = holm_bonferroni_adjust(
                 {k: v["p_value_two_sided_exact"] for k, v in exploratory_llm.items()}
@@ -212,6 +216,11 @@ def main() -> None:
                 v["significant_after_holm_alpha_0_05"] = holm_llm[k] < 0.05
 
             split_292_eval["eval_45_llm_reanalysis"] = {
+                "analysis_status": (
+                    "RETROSPECTIVE / EXPLORATORY ONLY — the N=45 pilot was analyzed after seeing outputs; "
+                    "no comparison here is claimed as prespecified. See docs/PRE_REGISTRATION_7B_PLAN.md "
+                    "for the commit-timestamped pre-registered analysis plan for the 7B GPU run."
+                ),
                 "power_note": (
                     "At N=45 and p~0.35, binomial SE ~ 0.071 (95% CI width ~ +/-0.14); "
                     "McNemar requires a ~20+ percentage-point gap for 80% power. "
@@ -231,11 +240,7 @@ def main() -> None:
                     "macro_f1": summarize_seed_stability([seed_m[s]["macro_f1"] for s in (42, 1337, 2026)]),
                     "rho": summarize_seed_stability([seed_m[s]["boundary_escalation_rate_rho"] for s in (42, 1337, 2026)]),
                 },
-                "prespecified_primary_mcnemar": {
-                    "comparison": "tuned_lora (prespecified seed=42) vs base_untuned on D_eval (N=45)",
-                    **primary_llm,
-                },
-                "exploratory_mcnemar_holm_bonferroni": exploratory_llm,
+                "retrospective_exploratory_mcnemar_holm": exploratory_llm,
             }
 
         report["existing_split_292_train"] = split_292_eval

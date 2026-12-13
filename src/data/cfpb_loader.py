@@ -96,19 +96,26 @@ def build_cfpb_user_prompt(
     intake_meta: Dict[str, Any],
     narrative: str,
     rules_snapshot: str = CFPB_RULES_SNAPSHOT,
+    include_company: bool = False,
 ) -> str:
-    """Leak-free prompt containing ONLY intake-time fields and scrubbed consumer narrative."""
-    safe_meta = {
+    """Leak-free prompt containing ONLY pre-submission intake fields and scrubbed consumer narrative.
+
+    By default (`include_company=False`), excludes `company` identity so a single-institution
+    auditor model cannot rely on bank-identity shortcuts. Strictly excludes all post-submission
+    fields (`company_response`, `company_public_response`, `timely_response`, `consumer_disputed`).
+    """
+    safe_meta: Dict[str, Any] = {
         "complaint_id": intake_meta.get("complaint_id"),
         "product": intake_meta.get("product"),
         "sub_product": intake_meta.get("sub_product"),
         "issue": intake_meta.get("issue"),
         "sub_issue": intake_meta.get("sub_issue"),
-        "company": intake_meta.get("company"),
         "state": intake_meta.get("state"),
         "submitted_via": intake_meta.get("submitted_via"),
         "tags": intake_meta.get("tags"),
     }
+    if include_company:
+        safe_meta["company"] = intake_meta.get("company")
     return (
         f"POLICY:\n{rules_snapshot.strip()}\n\n"
         f"INTAKE_METADATA: {json.dumps(safe_meta, sort_keys=True, ensure_ascii=False)}\n"
@@ -124,8 +131,14 @@ def build_cfpb_messages(
     intake_meta: Dict[str, Any],
     narrative: str,
     few_shot_examples: Optional[List[Dict[str, Any]]] = None,
+    include_company: bool = False,
 ) -> List[Dict[str, str]]:
     """Build chat messages (zero-shot or few-shot) identical across train and eval."""
+    meta_keys = (
+        ("complaint_id", "product", "sub_product", "issue", "sub_issue", "company", "state", "submitted_via", "tags")
+        if include_company
+        else ("complaint_id", "product", "sub_product", "issue", "sub_issue", "state", "submitted_via", "tags")
+    )
     messages: List[Dict[str, str]] = [
         {"role": "system", "content": build_cfpb_system_prompt()}
     ]
@@ -133,10 +146,10 @@ def build_cfpb_messages(
         for idx, ex in enumerate(few_shot_examples):
             # Include full POLICY once on the first example, concise metadata+narrative on subsequent turns
             ex_content = (
-                build_cfpb_user_prompt(ex["intake_meta"], ex["narrative"])
+                build_cfpb_user_prompt(ex["intake_meta"], ex["narrative"], include_company=include_company)
                 if idx == 0
                 else (
-                    f"INTAKE_METADATA: {json.dumps({k: ex['intake_meta'].get(k) for k in ('complaint_id','product','sub_product','issue','sub_issue','company','state','submitted_via','tags')}, sort_keys=True, ensure_ascii=False)}\n"
+                    f"INTAKE_METADATA: {json.dumps({k: ex['intake_meta'].get(k) for k in meta_keys}, sort_keys=True, ensure_ascii=False)}\n"
                     f"CONSUMER_NARRATIVE: {_clean_narrative(ex['narrative'], max_chars=240)}\n"
                     "Respond with verdict, confidence, and rationale."
                 )
@@ -147,7 +160,7 @@ def build_cfpb_messages(
             {
                 "role": "user",
                 "content": (
-                    f"INTAKE_METADATA: {json.dumps({k: intake_meta.get(k) for k in ('complaint_id','product','sub_product','issue','sub_issue','company','state','submitted_via','tags')}, sort_keys=True, ensure_ascii=False)}\n"
+                    f"INTAKE_METADATA: {json.dumps({k: intake_meta.get(k) for k in meta_keys}, sort_keys=True, ensure_ascii=False)}\n"
                     f"CONSUMER_NARRATIVE: {_clean_narrative(narrative)}\n\n"
                     "RESPONSE FORMAT:\n"
                     "verdict: <approve|deny|escalate>\n"
@@ -160,7 +173,7 @@ def build_cfpb_messages(
         messages.append(
             {
                 "role": "user",
-                "content": build_cfpb_user_prompt(intake_meta, narrative),
+                "content": build_cfpb_user_prompt(intake_meta, narrative, include_company=include_company),
             }
         )
     return messages

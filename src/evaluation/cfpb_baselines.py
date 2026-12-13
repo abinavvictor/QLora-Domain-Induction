@@ -204,6 +204,7 @@ def evaluate_cfpb_predictions(
 
     lat_arr = np.array(latencies_ms, dtype=float)
     bal_acc = float(balanced_accuracy_score(gold_labels, preds))
+    confs = [float(p.get("confidence", 0.0)) for p in parsed_outputs]
     boot = bootstrap_eval_cis(
         gold_labels=gold_labels,
         preds=preds,
@@ -211,6 +212,12 @@ def evaluate_cfpb_predictions(
         n_resamples=5000,
         seed=42,
     )
+    rc_curve = compute_risk_coverage_curve(
+        gold_labels=gold_labels,
+        preds=preds,
+        confidences=confs,
+    )
+    auto_cov = round(len(auto_pairs) / n, 4)
     return {
         "n_eval": n,
         "accuracy": round(sum(correct_flags) / n, 4),
@@ -224,16 +231,133 @@ def evaluate_cfpb_predictions(
         "boundary_escalation_rate_rho": round(sum(esc_flags) / n, 4),
         "rho_bootstrap_95ci": boot["rho_95ci"],
         "auto_resolved_count": len(auto_pairs),
+        "auto_coverage_at_tau": auto_cov,
         "selective_accuracy_on_auto_resolved": (
             round(selective_acc, 4) if selective_acc is not None else None
         ),
+        "risk_coverage_curve": rc_curve,
         "predicted_distribution": dict(Counter(preds)),
         "median_latency_ms": round(float(np.median(lat_arr)), 1),
         "p95_latency_ms": round(float(np.percentile(lat_arr, 95)), 1),
-        # Stored as raw booleans for exact paired McNemar tests
+        # Stored as raw booleans for exact paired McNemar & paired bootstrap delta tests
         "_correct_flags": correct_flags,
         "_escalated_flags": esc_flags,
         "_predictions": preds,
+        "_confidences": confs,
+    }
+
+
+def compute_risk_coverage_curve(
+    *,
+    gold_labels: Sequence[str],
+    preds: Sequence[str],
+    confidences: Sequence[float],
+    target_coverages: Sequence[float] = (0.10, 0.20, 0.30, 0.50, 0.75, 1.00),
+) -> Dict[str, Any]:
+    """Compute selective accuracy, selective risk (1 - acc), and AURC across coverage levels."""
+    n = len(gold_labels)
+    if n == 0:
+        return {"aurc": 1.0, "operating_points": []}
+
+    correct = np.array([p == g for p, g in zip(preds, gold_labels)], dtype=np.float64)
+    conf_arr = np.array(confidences, dtype=np.float64)
+    # Sort descending by confidence (stable deterministic tie-break by index)
+    order = np.argsort(-conf_arr, kind="mergesort")
+    sorted_corr = correct[order]
+    sorted_conf = conf_arr[order]
+
+    # Exact discrete AURC = mean risk across all k = 1..n top-confident prefixes
+    cum_corr = np.cumsum(sorted_corr)
+    k_vals = np.arange(1, n + 1, dtype=np.float64)
+    risks_all = 1.0 - (cum_corr / k_vals)
+    aurc = float(np.mean(risks_all))
+
+    points: List[Dict[str, Any]] = []
+    for cov in target_coverages:
+        k = max(1, min(n, int(round(cov * n))))
+        sel_acc = float(cum_corr[k - 1] / k)
+        points.append(
+            {
+                "target_coverage": round(float(cov), 2),
+                "actual_coverage": round(k / n, 4),
+                "n_covered": k,
+                "min_confidence_cutoff": round(float(sorted_conf[k - 1]), 4),
+                "selective_accuracy": round(sel_acc, 4),
+                "selective_risk": round(1.0 - sel_acc, 4),
+            }
+        )
+
+    return {
+        "aurc": round(aurc, 4),
+        "operating_points": points,
+    }
+
+
+def paired_bootstrap_delta_ci(
+    *,
+    gold_labels: Sequence[str],
+    baseline_preds: Sequence[str],
+    treatment_preds: Sequence[str],
+    n_resamples: int = 5000,
+    seed: int = 42,
+    confidence: float = 0.95,
+) -> Dict[str, Any]:
+    """Paired bootstrap 95% CI on (treatment - baseline) for Accuracy and Macro-F1."""
+    n = len(gold_labels)
+    if n == 0:
+        return {
+            "delta_accuracy": 0.0,
+            "delta_accuracy_paired_bootstrap_95ci": [0.0, 0.0],
+            "delta_macro_f1": 0.0,
+            "delta_macro_f1_paired_bootstrap_95ci": [0.0, 0.0],
+        }
+
+    cls_to_idx = {c: i for i, c in enumerate(CANONICAL_CLASSES)}
+    y_true = np.array([cls_to_idx.get(g, 1) for g in gold_labels], dtype=np.int64)
+    y_base = np.array([cls_to_idx.get(p, 1) for p in baseline_preds], dtype=np.int64)
+    y_treat = np.array([cls_to_idx.get(p, 1) for p in treatment_preds], dtype=np.int64)
+
+    obs_delta_acc = float((y_treat == y_true).mean() - (y_base == y_true).mean())
+    obs_f1_base = float(
+        f1_score(gold_labels, baseline_preds, labels=list(CANONICAL_CLASSES), average="macro", zero_division=0)
+    )
+    obs_f1_treat = float(
+        f1_score(gold_labels, treatment_preds, labels=list(CANONICAL_CLASSES), average="macro", zero_division=0)
+    )
+    obs_delta_f1 = obs_f1_treat - obs_f1_base
+
+    rng = np.random.default_rng(seed)
+    idx = rng.integers(0, n, size=(n_resamples, n))
+    yt_b = y_true[idx]
+    yb_b = y_base[idx]
+    ytreat_b = y_treat[idx]
+
+    delta_acc_samples = (ytreat_b == yt_b).mean(axis=1) - (yb_b == yt_b).mean(axis=1)
+
+    def _boot_macro_f1(yp: np.ndarray) -> np.ndarray:
+        f1_sum = np.zeros(n_resamples, dtype=np.float64)
+        for c_idx in range(len(CANONICAL_CLASSES)):
+            t_m = yt_b == c_idx
+            p_m = yp == c_idx
+            tp = (t_m & p_m).sum(axis=1).astype(np.float64)
+            fp = ((~t_m) & p_m).sum(axis=1).astype(np.float64)
+            fn = (t_m & (~p_m)).sum(axis=1).astype(np.float64)
+            denom = 2.0 * tp + fp + fn
+            f1_sum += np.where(denom > 0, (2.0 * tp) / np.where(denom > 0, denom, 1.0), 0.0)
+        return f1_sum / len(CANONICAL_CLASSES)
+
+    delta_f1_samples = _boot_macro_f1(ytreat_b) - _boot_macro_f1(yb_b)
+
+    alpha = (1.0 - confidence) / 2.0
+    lo_q, hi_q = alpha * 100.0, (1.0 - alpha) * 100.0
+
+    acc_ci = [round(float(np.percentile(delta_acc_samples, lo_q)), 4), round(float(np.percentile(delta_acc_samples, hi_q)), 4)]
+    f1_ci = [round(float(np.percentile(delta_f1_samples, lo_q)), 4), round(float(np.percentile(delta_f1_samples, hi_q)), 4)]
+    return {
+        "delta_accuracy": round(obs_delta_acc, 4),
+        "delta_accuracy_paired_bootstrap_95ci": acc_ci,
+        "delta_macro_f1": round(obs_delta_f1, 4),
+        "delta_macro_f1_paired_bootstrap_95ci": f1_ci,
     }
 
 
@@ -346,28 +470,65 @@ def summarize_seed_stability(values: Sequence[float]) -> Dict[str, Any]:
     }
 
 
+# Explicit CFPB Feature Audit (strictly pre-submission intake fields ONLY)
+CFPB_LEGITIMATE_INTAKE_FIELDS: Tuple[str, ...] = (
+    "product",
+    "sub_product",
+    "issue",
+    "sub_issue",
+    "state",
+    "submitted_via",
+    "tags",
+)
+CFPB_INTAKE_FIELDS_WITH_COMPANY: Tuple[str, ...] = CFPB_LEGITIMATE_INTAKE_FIELDS + ("company",)
+CFPB_EXCLUDED_POST_SUBMISSION_FIELDS: Tuple[str, ...] = (
+    "company_response_to_consumer",
+    "company_response",
+    "company_public_response",
+    "timely_response",
+    "consumer_disputed",
+    "date_sent_to_company",
+)
+
+
 class CFPBTfidfLogRegBaseline:
     """Fast classical learnability baseline: TF-IDF n-grams + structured metadata + L2 Logistic Regression.
 
-    Supports three feature ablations:
-      - `narrative_only`: Tests pure text learnability from consumer narratives alone
-      - `metadata_only` : Tests structured intake fields alone (product/issue/company/state/tags)
-      - `combined`      : Word+char TF-IDF narratives concatenated with one-hot intake metadata
+    Supports five feature ablations to audit metadata leakage and company-identity shortcuts:
+      - `narrative_only`        : Pure text learnability from consumer narratives alone
+      - `metadata_no_company`   : Strictly single-institution intake fields (no `company`)
+      - `combined_no_company`   : Narrative + single-institution intake fields (no `company`)
+      - `metadata_with_company` : Intake fields + `company` identity (cross-bank sensitivity check)
+      - `combined_with_company` : Narrative + intake fields + `company` identity (sensitivity check)
+    Legacy aliases `metadata_only` -> `metadata_no_company` and `combined` -> `combined_no_company`.
     """
-
-    _META_FIELDS = ("product", "sub_product", "issue", "sub_issue", "company", "state", "submitted_via", "tags")
 
     def __init__(
         self,
-        mode: Literal["narrative_only", "metadata_only", "combined"] = "combined",
-        c_reg: float = 1.0,
+        mode: Literal[
+            "narrative_only",
+            "metadata_no_company",
+            "combined_no_company",
+            "metadata_with_company",
+            "combined_with_company",
+            "metadata_only",
+            "combined",
+        ] = "combined_no_company",
         class_weight: Optional[str] = "balanced",
         random_seed: int = 42,
     ) -> None:
+        if mode == "metadata_only":
+            mode = "metadata_no_company"
+        elif mode == "combined":
+            mode = "combined_no_company"
         self.mode = mode
-        self.c_reg = c_reg
         self.class_weight = class_weight
         self.random_seed = random_seed
+        self._meta_fields = (
+            CFPB_INTAKE_FIELDS_WITH_COMPANY
+            if mode.endswith("_with_company")
+            else CFPB_LEGITIMATE_INTAKE_FIELDS
+        )
         self._word_vec = TfidfVectorizer(
             ngram_range=(1, 2),
             sublinear_tf=True,
@@ -377,7 +538,6 @@ class CFPBTfidfLogRegBaseline:
         )
         self._ohe = OneHotEncoder(handle_unknown="ignore")
         self._clf = LogisticRegression(
-            C=c_reg,
             class_weight=class_weight,
             max_iter=1000,
             random_state=random_seed,
@@ -387,7 +547,7 @@ class CFPBTfidfLogRegBaseline:
         out: List[List[str]] = []
         for r in rows:
             m = r.get("intake_meta") or {}
-            out.append([str(m.get(k) or "None") for k in self._META_FIELDS])
+            out.append([str(m.get(k) or "None") for k in self._meta_fields])
         return out
 
     def _featurize(self, rows: Sequence[Dict[str, Any]], fit: bool):
@@ -395,7 +555,7 @@ class CFPBTfidfLogRegBaseline:
         meta = self._extract_meta_matrix(rows)
         if self.mode == "narrative_only":
             return self._word_vec.fit_transform(narratives) if fit else self._word_vec.transform(narratives)
-        if self.mode == "metadata_only":
+        if self.mode.startswith("metadata_"):
             return self._ohe.fit_transform(meta) if fit else self._ohe.transform(meta)
         x_txt = self._word_vec.fit_transform(narratives) if fit else self._word_vec.transform(narratives)
         x_meta = self._ohe.fit_transform(meta) if fit else self._ohe.transform(meta)
@@ -479,9 +639,17 @@ def run_cfpb_learnability_cv(
         latencies_ms=[x["latency_ms"] for x in rules_raw],
     )
 
-    # 3. Out-of-fold 5-fold CV for TF-IDF + LogReg across all 3 feature ablations
+    # 3. Out-of-fold 5-fold CV for TF-IDF + LogReg across all 5 feature ablations
+    #    (strictly auditing `company` identity IN vs OUT)
     logreg_results: Dict[str, Dict[str, Any]] = {}
-    for mode in ("narrative_only", "metadata_only", "combined"):
+    modes = (
+        "narrative_only",
+        "metadata_no_company",
+        "combined_no_company",
+        "metadata_with_company",
+        "combined_with_company",
+    )
+    for mode in modes:
         oof_parsed: List[Optional[Dict[str, Any]]] = [None] * n
         oof_lat: List[float] = [0.0] * n
         fold_accs: List[float] = []
@@ -515,34 +683,42 @@ def run_cfpb_learnability_cv(
         m["cv_fold_macro_f1"] = summarize_seed_stability(fold_f1s)
         logreg_results[f"tfidf_logreg_{mode}"] = m
 
-    # Prespecified PRIMARY comparison (1 single test, alpha=0.05)
-    primary_test = mcnemar_correctness_test(
-        rules_metrics["_correct_flags"],
-        logreg_results["tfidf_logreg_combined"]["_correct_flags"],
-        alpha=0.05,
-    )
+    # All retrospective / exploratory pairwise comparisons (Holm-Bonferroni adjusted + paired bootstrap delta CIs)
+    def _pair_cmp(base_m: Dict[str, Any], treat_m: Dict[str, Any]) -> Dict[str, Any]:
+        mc = mcnemar_correctness_test(base_m["_correct_flags"], treat_m["_correct_flags"])
+        pb = paired_bootstrap_delta_ci(
+            gold_labels=gold,
+            baseline_preds=base_m["_predictions"],
+            treatment_preds=treat_m["_predictions"],
+            n_resamples=5000,
+            seed=random_seed,
+        )
+        return {**mc, **pb}
 
-    # EXPLORATORY comparisons with Holm-Bonferroni FWER adjustment
     exploratory_raw = {
-        "tfidf_combined_vs_majority": mcnemar_correctness_test(
-            maj_metrics["_correct_flags"],
-            logreg_results["tfidf_logreg_combined"]["_correct_flags"],
+        "combined_no_company_vs_rules": _pair_cmp(rules_metrics, logreg_results["tfidf_logreg_combined_no_company"]),
+        "combined_no_company_vs_majority": _pair_cmp(maj_metrics, logreg_results["tfidf_logreg_combined_no_company"]),
+        "narrative_only_vs_rules": _pair_cmp(rules_metrics, logreg_results["tfidf_logreg_narrative_only"]),
+        "metadata_no_company_vs_rules": _pair_cmp(rules_metrics, logreg_results["tfidf_logreg_metadata_no_company"]),
+        "combined_no_company_vs_narrative_only": _pair_cmp(
+            logreg_results["tfidf_logreg_narrative_only"],
+            logreg_results["tfidf_logreg_combined_no_company"],
         ),
-        "tfidf_narrative_only_vs_rules": mcnemar_correctness_test(
-            rules_metrics["_correct_flags"],
-            logreg_results["tfidf_logreg_narrative_only"]["_correct_flags"],
+        "combined_no_company_vs_metadata_no_company": _pair_cmp(
+            logreg_results["tfidf_logreg_metadata_no_company"],
+            logreg_results["tfidf_logreg_combined_no_company"],
         ),
-        "tfidf_metadata_only_vs_rules": mcnemar_correctness_test(
-            rules_metrics["_correct_flags"],
-            logreg_results["tfidf_logreg_metadata_only"]["_correct_flags"],
+        "company_identity_effect_metadata_only": _pair_cmp(
+            logreg_results["tfidf_logreg_metadata_no_company"],
+            logreg_results["tfidf_logreg_metadata_with_company"],
         ),
-        "tfidf_combined_vs_narrative_only": mcnemar_correctness_test(
-            logreg_results["tfidf_logreg_narrative_only"]["_correct_flags"],
-            logreg_results["tfidf_logreg_combined"]["_correct_flags"],
+        "company_identity_effect_combined": _pair_cmp(
+            logreg_results["tfidf_logreg_combined_no_company"],
+            logreg_results["tfidf_logreg_combined_with_company"],
         ),
-        "tfidf_combined_vs_metadata_only": mcnemar_correctness_test(
-            logreg_results["tfidf_logreg_metadata_only"]["_correct_flags"],
-            logreg_results["tfidf_logreg_combined"]["_correct_flags"],
+        "combined_with_company_vs_metadata_with_company": _pair_cmp(
+            logreg_results["tfidf_logreg_metadata_with_company"],
+            logreg_results["tfidf_logreg_combined_with_company"],
         ),
     }
     holm_p = holm_bonferroni_adjust(
@@ -558,6 +734,16 @@ def run_cfpb_learnability_cv(
     return {
         "n_total": n,
         "n_splits": n_splits,
+        "oof_pooling_note": (
+            "Out-of-fold predictions are pooled across 5 stratified folds for McNemar and paired bootstrap; "
+            "because training folds overlap across splits, p-values are mildly optimistic relative to fully "
+            "independent splits. Per-fold accuracy and Macro-F1 are also reported."
+        ),
+        "feature_audit": {
+            "single_institution_intake_fields_no_company": list(CFPB_LEGITIMATE_INTAKE_FIELDS),
+            "cross_institution_fields_with_company": list(CFPB_INTAKE_FIELDS_WITH_COMPANY),
+            "excluded_post_submission_fields": list(CFPB_EXCLUDED_POST_SUBMISSION_FIELDS),
+        },
         "class_distribution": class_counts,
         "majority_class": majority_cls,
         "models": {
@@ -565,11 +751,7 @@ def run_cfpb_learnability_cv(
             "rules_baseline": _clean(rules_metrics),
             **{k: _clean(v) for k, v in logreg_results.items()},
         },
-        "prespecified_primary_mcnemar": {
-            "comparison": "tfidf_logreg_combined vs rules_baseline (5-fold OOF accuracy)",
-            **primary_test,
-        },
-        "exploratory_mcnemar_holm_bonferroni": exploratory_raw,
+        "retrospective_exploratory_mcnemar_holm": exploratory_raw,
     }
 
 
